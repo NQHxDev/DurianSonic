@@ -1,9 +1,9 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use durian_sonic::config::Config;
 use durian_sonic::dataset::{
-    compute_class_weights, load_and_verify_metadata, stratified_group_split_by_fruit,
-    PlatformTarget,
+    compute_class_weights, extract_physical_fruit_tag, load_and_verify_metadata,
+    stratified_group_split_by_fruit, PlatformTarget,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -50,6 +50,32 @@ enum Commands {
         /// Compute device: "auto" (probe GPU, fallback CPU), "gpu" (force GPU), "cpu" (force CPU)
         #[arg(long, default_value = "auto")]
         device: String,
+
+        /// Path to source checkpoint for warm-start transfer (e.g., artifacts/durian_android.mpk)
+        #[arg(long)]
+        warm_start: Option<PathBuf>,
+
+        /// Target platform ("iphone" or "android") whose Val/Test fruits to exclude from source Train split
+        #[arg(long)]
+        exclude_target_eval: Option<String>,
+    },
+    /// Prepare pretrained MobileNetV4 backbone from safetensors
+    PrepareBackbone {
+        /// Input safetensors file path
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Output path stem for .burnpack + .manifest.json (e.g., "weights/mobilenetv4_small")
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Source repository identifier (e.g., "timm/mobilenetv4_conv_small.e2400_r224_in1k@abc123")
+        #[arg(long)]
+        source_repo: String,
+
+        /// Force overwrite existing files even if SHA-256 matches
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -70,11 +96,12 @@ fn print_confusion_matrix(cm: &[[usize; 3]; 3]) {
 }
 
 fn main() -> Result<()> {
-    // Initialize tracing subscriber for logging
+    // Initialize tracing subscriber for logging (filter out noisy third-party symphonia logs)
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("durian_sonic=info,symphonia=error,warn")
+            }),
         )
         .with_target(false)
         .with_writer(std::io::stderr)
@@ -92,8 +119,26 @@ fn main() -> Result<()> {
             data_dir,
             output,
             device,
+            warm_start,
+            exclude_target_eval,
         }) => {
-            train_command(platform, config, data_dir, output, device)?;
+            train_command(
+                platform,
+                config,
+                data_dir,
+                output,
+                device,
+                warm_start,
+                exclude_target_eval,
+            )?;
+        }
+        Some(Commands::PrepareBackbone {
+            input,
+            output,
+            source_repo,
+            force,
+        }) => {
+            prepare_backbone_command(input, output, source_repo, force)?;
         }
         None => {
             // This branch is unreachable because arg_required_else_help = true
@@ -193,6 +238,26 @@ fn verify_dataset_command(data_dir_override: Option<PathBuf>, config_path: PathB
         let train_test_overlap = train_fruits.intersection(&test_fruits).count();
         let val_test_overlap = val_fruits.intersection(&test_fruits).count();
 
+        let train_tags: HashSet<u32> = splits
+            .train
+            .iter()
+            .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+            .collect();
+        let val_tags: HashSet<u32> = splits
+            .val
+            .iter()
+            .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+            .collect();
+        let test_tags: HashSet<u32> = splits
+            .test
+            .iter()
+            .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+            .collect();
+
+        let train_val_tag_overlap = train_tags.intersection(&val_tags).count();
+        let train_test_tag_overlap = train_tags.intersection(&test_tags).count();
+        let val_test_tag_overlap = val_tags.intersection(&test_tags).count();
+
         println!(
             "  Train: {} files from {} fruits",
             splits.train.len(),
@@ -210,14 +275,29 @@ fn verify_dataset_command(data_dir_override: Option<PathBuf>, config_path: PathB
         );
 
         println!("\nAnti-leakage verification:");
-        println!("  Train/Val overlap: {} fruits", train_val_overlap);
-        println!("  Train/Test overlap: {} fruits", train_test_overlap);
-        println!("  Val/Test overlap: {} fruits", val_test_overlap);
+        println!(
+            "  Train/Val overlap: {} fruits ({} physical _T tags)",
+            train_val_overlap, train_val_tag_overlap
+        );
+        println!(
+            "  Train/Test overlap: {} fruits ({} physical _T tags)",
+            train_test_overlap, train_test_tag_overlap
+        );
+        println!(
+            "  Val/Test overlap: {} fruits ({} physical _T tags)",
+            val_test_overlap, val_test_tag_overlap
+        );
 
-        if train_val_overlap == 0 && train_test_overlap == 0 && val_test_overlap == 0 {
-            println!("  Status: PASS - Zero fruit_id leakage across splits\n");
+        if train_val_overlap == 0
+            && train_test_overlap == 0
+            && val_test_overlap == 0
+            && train_val_tag_overlap == 0
+            && train_test_tag_overlap == 0
+            && val_test_tag_overlap == 0
+        {
+            println!("  Status: PASS - Zero fruit_id & physical _T tag leakage across splits\n");
         } else {
-            eprintln!("  Status: FAIL - Fruit_id leakage detected!\n");
+            eprintln!("  Status: FAIL - Physical fruit leakage detected!\n");
             std::process::exit(1);
         }
 
@@ -236,8 +316,10 @@ fn train_command(
     data_dir_override: Option<PathBuf>,
     output_override: Option<PathBuf>,
     device_str: String,
+    warm_start: Option<PathBuf>,
+    exclude_target_eval: Option<String>,
 ) -> Result<()> {
-    use durian_sonic::training::run_platform_training;
+    use durian_sonic::training::{run_platform_training, TrainingOptions};
 
     // Load configuration
     if !config_path.exists() {
@@ -355,11 +437,32 @@ fn train_command(
         }
     };
 
+    // Parse optional exclude_target_eval platform
+    let exclude_target_eval_platform = match exclude_target_eval {
+        Some(ref target_str) => match target_str.to_lowercase().as_str() {
+            "iphone" => Some(PlatformTarget::Iphone),
+            "android" => Some(PlatformTarget::Android),
+            _ => {
+                eprintln!(
+                    "Error: Invalid --exclude-target-eval platform '{}'. Must be 'iphone' or 'android'.",
+                    target_str
+                );
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
+    let options = TrainingOptions {
+        warm_start_checkpoint: warm_start,
+        exclude_target_eval_platform,
+    };
+
     tracing::info!("Starting training...");
     println!("Starting training...\n");
 
     // Run training
-    let outcome = run_platform_training(&config, platform, &output_path, &device)?;
+    let outcome = run_platform_training(&config, platform, &output_path, &device, &options)?;
 
     // Print results
     println!("\n------------------------------------------");
@@ -386,10 +489,16 @@ fn train_command(
         outcome.artifact_size_bytes,
         outcome.artifact_size_bytes as f64 / 1_000_000.0
     );
-    if outcome.artifact_size_bytes < 2_000_000 {
-        println!("  Status: PASS (< 2.0 MB)\n");
+    if outcome.artifact_size_bytes <= config.model.max_model_size_bytes {
+        println!(
+            "  Status: PASS (<= {:.1} MB budget)\n",
+            config.model.max_model_size_bytes as f64 / 1_000_000.0
+        );
     } else {
-        println!("  Status: FAIL (>= 2.0 MB)\n");
+        println!(
+            "  Status: FAIL (> {:.1} MB budget)\n",
+            config.model.max_model_size_bytes as f64 / 1_000_000.0
+        );
     }
 
     println!("Test Evaluation (Tap-Level):");
@@ -447,7 +556,107 @@ fn train_command(
         println!("Quality Status: FAIL (Target: Macro F1 >= 0.85 and Balanced Accuracy >= 0.85)");
     }
 
+    if !outcome.report_files.is_empty() {
+        println!("\nExported Report & Metric Files:");
+        for file_path in &outcome.report_files {
+            println!("  - {}", file_path.display());
+        }
+    }
+
     println!("\n------------------------------------------");
+
+    Ok(())
+}
+
+fn prepare_backbone_command(
+    input: PathBuf,
+    output: PathBuf,
+    source_repo: String,
+    force: bool,
+) -> Result<()> {
+    use durian_sonic::model::MobileNetV4Backbone;
+    use std::fs;
+
+    let burnpack_path = if output.extension().and_then(|s| s.to_str()) == Some("burnpack") {
+        output.clone()
+    } else {
+        output.with_extension("burnpack")
+    };
+    let manifest_path = burnpack_path.with_extension("manifest.json");
+
+    println!("DurianSonic Backbone Preparation");
+    println!("------------------------------------------");
+    println!("Input safetensors: {}", input.display());
+    println!("Output package: {}", burnpack_path.display());
+    println!("Output manifest: {}", manifest_path.display());
+    println!("Source: {}", source_repo);
+    println!("Force overwrite: {}\n", force);
+
+    let device = burn::tensor::Device::flex();
+
+    // 1. Idempotent skip when existing .burnpack + .manifest.json pass strict SHA-256 verification
+    if !force && burnpack_path.exists() && manifest_path.exists() {
+        println!("Output files already exist. Validating integrity...");
+        match MobileNetV4Backbone::load_pretrained_package(&burnpack_path, &manifest_path, &device)
+        {
+            Ok(_) => {
+                println!(
+                    "PASS: Existing pretrained package verified. Skipping conversion (use --force to overwrite)."
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                println!("WARN: Existing package failed validation: {}", e);
+                println!("Proceeding with conversion...\n");
+            }
+        }
+    }
+
+    // 2. Verify input file exists before conversion
+    if !input.is_file() {
+        eprintln!(
+            "Error: Input safetensors file not found: {}",
+            input.display()
+        );
+        std::process::exit(1);
+    }
+
+    // 3. Create output directory if needed
+    if let Some(parent) = burnpack_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create output directory: {}", parent.display())
+            })?;
+            println!("Created output directory: {}", parent.display());
+        }
+    }
+
+    // 4. Convert safetensors to verified .burnpack + .manifest.json
+    println!("Converting safetensors to burnpack format...");
+
+    let manifest = MobileNetV4Backbone::prepare_from_safetensors_with_source(
+        &input,
+        &burnpack_path,
+        &manifest_path,
+        &source_repo,
+        &device,
+    )
+    .with_context(|| "Failed to prepare backbone from safetensors")?;
+
+    println!("\nPASS: Successfully prepared MobileNetV4 backbone:");
+    println!("  - Package: {}", burnpack_path.display());
+    println!("  - Manifest: {}", manifest_path.display());
+    println!("  - Mapped tensors: {}", manifest.applied_tensors.len());
+    println!("  - Backbone parameters: {}", manifest.num_parameters);
+    println!("  - Package SHA-256: {}", manifest.package_sha256);
+
+    if let Ok(metadata) = fs::metadata(&burnpack_path) {
+        println!(
+            "  - Burnpack size: {} bytes ({:.2} MB)",
+            metadata.len(),
+            metadata.len() as f64 / 1_000_000.0
+        );
+    }
 
     Ok(())
 }
@@ -543,5 +752,105 @@ mod tests {
         // Note: Invalid platform strings like "banana" are accepted by clap parser
         // but rejected at runtime in train_command() with std::process::exit(1)
         // This test validates the CLI parsing layer, not runtime validation
+    }
+
+    #[test]
+    fn test_cli_prepare_backbone_subcommand_parsing() {
+        // Test valid PrepareBackbone command with all required flags
+        let args = vec![
+            "durian-sonic",
+            "prepare-backbone",
+            "--input",
+            "weights/model.safetensors",
+            "--output",
+            "weights/mobilenetv4_small",
+            "--source-repo",
+            "timm/mobilenetv4_conv_small.e2400_r224_in1k@abc123",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(
+            cli.is_ok(),
+            "Should parse 'prepare-backbone' with required flags"
+        );
+
+        if let Ok(parsed) = cli {
+            match parsed.command {
+                Some(Commands::PrepareBackbone {
+                    input,
+                    output,
+                    source_repo,
+                    force,
+                }) => {
+                    assert_eq!(input, PathBuf::from("weights/model.safetensors"));
+                    assert_eq!(output, PathBuf::from("weights/mobilenetv4_small"));
+                    assert_eq!(
+                        source_repo,
+                        "timm/mobilenetv4_conv_small.e2400_r224_in1k@abc123"
+                    );
+                    assert!(!force, "force should default to false");
+                }
+                _ => panic!("Expected PrepareBackbone command"),
+            }
+        }
+
+        // Test with --force flag
+        let args = vec![
+            "durian-sonic",
+            "prepare-backbone",
+            "--input",
+            "weights/model.safetensors",
+            "--output",
+            "weights/mobilenetv4_small",
+            "--source-repo",
+            "timm/mobilenetv4@abc",
+            "--force",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_ok(), "Should parse with --force flag");
+
+        if let Ok(parsed) = cli {
+            match parsed.command {
+                Some(Commands::PrepareBackbone { force, .. }) => {
+                    assert!(force, "force should be true when flag is present");
+                }
+                _ => panic!("Expected PrepareBackbone command"),
+            }
+        }
+
+        // Test missing required --input flag
+        let args = vec![
+            "durian-sonic",
+            "prepare-backbone",
+            "--output",
+            "weights/out",
+            "--source-repo",
+            "repo",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_err(), "Should fail without --input flag");
+
+        // Test missing required --output flag
+        let args = vec![
+            "durian-sonic",
+            "prepare-backbone",
+            "--input",
+            "weights/in",
+            "--source-repo",
+            "repo",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_err(), "Should fail without --output flag");
+
+        // Test missing required --source-repo flag
+        let args = vec![
+            "durian-sonic",
+            "prepare-backbone",
+            "--input",
+            "weights/in",
+            "--output",
+            "weights/out",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_err(), "Should fail without --source-repo flag");
     }
 }

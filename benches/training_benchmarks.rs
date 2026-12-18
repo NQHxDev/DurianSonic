@@ -6,7 +6,7 @@ use durian_sonic::dsp::{
     build_mel_filterbank, extract_tap_features, extract_tap_impulses, ImpulseConfig,
     SpectrogramConfig,
 };
-use durian_sonic::model::DurianAudioCnn;
+use durian_sonic::model::DurianMobileNetV4;
 use durian_sonic::training::{GradientDescent, LearningRateSchedule};
 
 fn benchmark_gradient_descent(c: &mut Criterion) {
@@ -66,20 +66,26 @@ fn benchmark_learning_rate_schedules(c: &mut Criterion) {
 fn benchmark_model_training(c: &mut Criterion) {
     let mut group = c.benchmark_group("model_training");
 
-    // Benchmark: DurianAudioCnn::forward (single-tap inference)
+    // Benchmark: DurianMobileNetV4::forward (single-tap inference)
     // Target: < 8.0 ms per tap on CPU (Constitution §IV)
     group.bench_function("forward_pass", |b| {
         let device = Device::flex();
 
         // Initialize model
-        let model = DurianAudioCnn::new(3, 0.3, &device);
+        let model = DurianMobileNetV4::new(
+            durian_sonic::model::PoolingMode::FreqPreserve { freq_bands: 4 },
+            128,
+            3,
+            0.3,
+            &device,
+        );
 
-        // Create synthetic input tensors [1, 1, 128, 128] and [1, 4]
-        let mel_data = vec![0.5f32; 128 * 128];
+        // Create synthetic input tensors [1, 3, 128, 128] and [1, 4]
+        let mel_data = vec![0.5f32; 3 * 128 * 128];
         let phys_data = vec![0.3f32, 0.5f32, 0.7f32, 0.9f32];
 
         let mel_spec = Tensor::<4>::from_data(
-            burn::tensor::TensorData::new(mel_data, [1, 1, 128, 128]),
+            burn::tensor::TensorData::new(mel_data, [1, 3, 128, 128]),
             &device,
         );
         let phys_feats =

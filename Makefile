@@ -29,6 +29,7 @@ help:
 	@echo "  make clippy            - Run clippy linter"
 	@echo "  make fmt               - Format code"
 	@echo "  make fmt-check         - Check formatting"
+	@echo "  make arch-audit        - Run training architecture audit"
 	@echo "  make ci                - Run all CI checks locally"
 	@echo ""
 	@echo "Documentation:"
@@ -122,8 +123,12 @@ fmt:
 fmt-check:
 	cargo fmt --all -- --check
 
+.PHONY: arch-audit
+arch-audit:
+	python3 scripts/verify_training_modules.py
+
 .PHONY: ci
-ci: fmt-check clippy test bench
+ci: fmt-check clippy test arch-audit bench
 	@echo "✓ All CI checks passed"
 
 .PHONY: doc

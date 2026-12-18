@@ -183,7 +183,7 @@ impl Default for DatasetConfig {
 /// Training hyperparameters configuration
 ///
 /// Specifies model training parameters including epochs, batch size, learning rate,
-/// regularization, and early stopping criteria.
+/// regularization, early stopping criteria, and two-stage fine-tuning parameters.
 ///
 /// # Examples
 ///
@@ -197,6 +197,10 @@ impl Default for DatasetConfig {
 ///     weight_decay: 0.0001,
 ///     label_smoothing: 0.05,
 ///     early_stopping_patience: 12,
+///     stage1_epochs: 5,
+///     stage1_learning_rate: 0.001,
+///     backbone_lr_multiplier: 0.1,
+///     stage2_min_epochs: 5,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -210,6 +214,14 @@ pub struct TrainingConfig {
     pub label_smoothing: f32,
     #[serde(default = "default_early_stopping_patience")]
     pub early_stopping_patience: usize,
+    #[serde(default = "default_stage1_epochs")]
+    pub stage1_epochs: usize,
+    #[serde(default = "default_stage1_learning_rate")]
+    pub stage1_learning_rate: f64,
+    #[serde(default = "default_backbone_lr_multiplier")]
+    pub backbone_lr_multiplier: f64,
+    #[serde(default = "default_stage2_min_epochs")]
+    pub stage2_min_epochs: usize,
 }
 
 fn default_weight_decay() -> f64 {
@@ -224,10 +236,26 @@ fn default_early_stopping_patience() -> usize {
     12
 }
 
+fn default_stage1_epochs() -> usize {
+    5
+}
+
+fn default_stage1_learning_rate() -> f64 {
+    0.001
+}
+
+fn default_backbone_lr_multiplier() -> f64 {
+    0.1
+}
+
+fn default_stage2_min_epochs() -> usize {
+    5
+}
+
 /// Model architecture configuration
 ///
-/// Specifies neural network architecture including input dimensions, hidden layers,
-/// activation functions, and regularization.
+/// Specifies neural network architecture including input dimensions, MobileNetV4-Conv-Small
+/// backbone parameters, pretrained weight settings, and model size budget.
 ///
 /// # Examples
 ///
@@ -237,13 +265,19 @@ fn default_early_stopping_patience() -> usize {
 /// let model = ModelConfig {
 ///     hidden_layers: vec![128, 64],
 ///     activation: "relu".to_string(),
-///     architecture: "durian_audio_cnn_small".to_string(),
-///     input_channels: 1,
+///     architecture: "mobilenetv4_conv_small".to_string(),
+///     input_channels: 3,
 ///     input_height: 128,
 ///     input_width: 128,
+///     pooling_mode: "freq_preserve".to_string(),
+///     freq_bands: 4,
+///     head_proj_dim: 128,
 ///     physics_features_dim: 4,
 ///     num_classes: 3,
 ///     dropout: 0.3,
+///     use_pretrained: true,
+///     pretrained_path: "pretrained/mobilenetv4_conv_small.burnpack".to_string(),
+///     max_model_size_bytes: 20_000_000,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,20 +292,32 @@ pub struct ModelConfig {
     pub input_height: usize,
     #[serde(default = "default_input_width")]
     pub input_width: usize,
+    #[serde(default = "default_pooling_mode")]
+    pub pooling_mode: String,
+    #[serde(default = "default_freq_bands")]
+    pub freq_bands: usize,
+    #[serde(default = "default_head_proj_dim")]
+    pub head_proj_dim: usize,
     #[serde(default = "default_physics_features_dim")]
     pub physics_features_dim: usize,
     #[serde(default = "default_num_classes")]
     pub num_classes: usize,
     #[serde(default = "default_dropout")]
     pub dropout: f64,
+    #[serde(default = "default_use_pretrained")]
+    pub use_pretrained: bool,
+    #[serde(default = "default_pretrained_path")]
+    pub pretrained_path: String,
+    #[serde(default = "default_max_model_size_bytes")]
+    pub max_model_size_bytes: u64,
 }
 
 fn default_architecture() -> String {
-    "durian_audio_cnn_small".to_string()
+    "mobilenetv4_conv_small".to_string()
 }
 
 fn default_input_channels() -> usize {
-    1
+    3
 }
 
 fn default_input_height() -> usize {
@@ -279,6 +325,18 @@ fn default_input_height() -> usize {
 }
 
 fn default_input_width() -> usize {
+    128
+}
+
+fn default_pooling_mode() -> String {
+    "freq_preserve".to_string()
+}
+
+fn default_freq_bands() -> usize {
+    4
+}
+
+fn default_head_proj_dim() -> usize {
     128
 }
 
@@ -294,6 +352,18 @@ fn default_dropout() -> f64 {
     0.3
 }
 
+fn default_use_pretrained() -> bool {
+    true
+}
+
+fn default_pretrained_path() -> String {
+    "pretrained/mobilenetv4_conv_small.burnpack".to_string()
+}
+
+fn default_max_model_size_bytes() -> u64 {
+    20_000_000
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
@@ -303,9 +373,15 @@ impl Default for ModelConfig {
             input_channels: default_input_channels(),
             input_height: default_input_height(),
             input_width: default_input_width(),
+            pooling_mode: default_pooling_mode(),
+            freq_bands: default_freq_bands(),
+            head_proj_dim: default_head_proj_dim(),
             physics_features_dim: default_physics_features_dim(),
             num_classes: default_num_classes(),
             dropout: default_dropout(),
+            use_pretrained: default_use_pretrained(),
+            pretrained_path: default_pretrained_path(),
+            max_model_size_bytes: default_max_model_size_bytes(),
         }
     }
 }
@@ -316,23 +392,33 @@ impl Default for Config {
             dsp: DspConfig::default(),
             dataset: DatasetConfig::default(),
             training: TrainingConfig {
-                epochs: 100,
+                epochs: 80,
                 batch_size: 32,
                 learning_rate: 0.001,
                 weight_decay: 0.0001,
                 label_smoothing: 0.05,
-                early_stopping_patience: 12,
+                early_stopping_patience: 15,
+                stage1_epochs: 5,
+                stage1_learning_rate: 0.001,
+                backbone_lr_multiplier: 0.1,
+                stage2_min_epochs: 5,
             },
             model: ModelConfig {
-                hidden_layers: vec![128, 64],
+                hidden_layers: vec![],
                 activation: "relu".to_string(),
-                architecture: "durian_audio_cnn_small".to_string(),
-                input_channels: 1,
+                architecture: "mobilenetv4_conv_small".to_string(),
+                input_channels: 3,
                 input_height: 128,
                 input_width: 128,
+                pooling_mode: "freq_preserve".to_string(),
+                freq_bands: 4,
+                head_proj_dim: 128,
                 physics_features_dim: 4,
                 num_classes: 3,
                 dropout: 0.3,
+                use_pretrained: true,
+                pretrained_path: "pretrained/mobilenetv4_conv_small.burnpack".to_string(),
+                max_model_size_bytes: 20_000_000,
             },
         }
     }
@@ -585,15 +671,27 @@ impl Config {
             ));
         }
 
+        if !self.training.stage1_learning_rate.is_finite() {
+            return Err(ConfigError::ValidationError(
+                "stage1_learning_rate must be finite".to_string(),
+            ));
+        }
+
+        if !self.training.backbone_lr_multiplier.is_finite() {
+            return Err(ConfigError::ValidationError(
+                "backbone_lr_multiplier must be finite".to_string(),
+            ));
+        }
+
         if self.training.epochs == 0 {
             return Err(ConfigError::ValidationError(
                 "epochs must be > 0".to_string(),
             ));
         }
 
-        if self.training.batch_size == 0 {
+        if self.training.batch_size < 2 {
             return Err(ConfigError::ValidationError(
-                "batch_size must be > 0".to_string(),
+                "batch_size must be >= 2".to_string(),
             ));
         }
 
@@ -621,6 +719,25 @@ impl Config {
             ));
         }
 
+        if self.training.stage1_epochs > self.training.epochs {
+            return Err(ConfigError::ValidationError(
+                "stage1_epochs must be <= epochs".to_string(),
+            ));
+        }
+
+        if self.training.stage1_learning_rate <= 0.0 || self.training.stage1_learning_rate >= 1.0 {
+            return Err(ConfigError::ValidationError(
+                "stage1_learning_rate must be > 0.0 and < 1.0".to_string(),
+            ));
+        }
+
+        if self.training.backbone_lr_multiplier <= 0.0 || self.training.backbone_lr_multiplier > 1.0
+        {
+            return Err(ConfigError::ValidationError(
+                "backbone_lr_multiplier must be > 0.0 and <= 1.0".to_string(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -638,22 +755,97 @@ impl Config {
             ));
         }
 
-        if self.model.input_channels == 0 {
-            return Err(ConfigError::ValidationError(
-                "input_channels must be > 0".to_string(),
-            ));
-        }
+        if self.model.architecture == "mobilenetv4_conv_small" {
+            if self.model.input_channels != 3 {
+                return Err(ConfigError::ValidationError(
+                    "input_channels must be 3 for mobilenetv4_conv_small".to_string(),
+                ));
+            }
 
-        if self.model.input_height == 0 {
-            return Err(ConfigError::ValidationError(
-                "input_height must be > 0".to_string(),
-            ));
-        }
+            if self.model.input_height < 32 || !self.model.input_height.is_multiple_of(32) {
+                return Err(ConfigError::ValidationError(
+                    "input_height must be >= 32 and divisible by 32".to_string(),
+                ));
+            }
 
-        if self.model.input_width == 0 {
-            return Err(ConfigError::ValidationError(
-                "input_width must be > 0".to_string(),
-            ));
+            if self.model.input_width < 32 || !self.model.input_width.is_multiple_of(32) {
+                return Err(ConfigError::ValidationError(
+                    "input_width must be >= 32 and divisible by 32".to_string(),
+                ));
+            }
+
+            let valid_pooling = ["freq_preserve", "global_avg"];
+            if !valid_pooling.contains(&self.model.pooling_mode.as_str()) {
+                return Err(ConfigError::ValidationError(format!(
+                    "pooling_mode must be one of: {:?}",
+                    valid_pooling
+                )));
+            }
+
+            if self.model.freq_bands == 0 || self.model.freq_bands > self.model.input_height / 32 {
+                return Err(ConfigError::ValidationError(format!(
+                    "freq_bands must be >= 1 and <= input_height / 32 ({})",
+                    self.model.input_height / 32
+                )));
+            }
+
+            if self.model.head_proj_dim == 0 {
+                return Err(ConfigError::ValidationError(
+                    "head_proj_dim must be > 0".to_string(),
+                ));
+            }
+
+            if self.model.use_pretrained && self.model.pretrained_path.trim().is_empty() {
+                return Err(ConfigError::ValidationError(
+                    "pretrained_path must be non-empty when use_pretrained is true".to_string(),
+                ));
+            }
+
+            if self.model.max_model_size_bytes == 0 {
+                return Err(ConfigError::ValidationError(
+                    "max_model_size_bytes must be > 0".to_string(),
+                ));
+            }
+        } else {
+            if self.model.input_channels == 0 {
+                return Err(ConfigError::ValidationError(
+                    "input_channels must be > 0".to_string(),
+                ));
+            }
+
+            if self.model.input_height == 0 {
+                return Err(ConfigError::ValidationError(
+                    "input_height must be > 0".to_string(),
+                ));
+            }
+
+            if self.model.input_width == 0 {
+                return Err(ConfigError::ValidationError(
+                    "input_width must be > 0".to_string(),
+                ));
+            }
+
+            if self.model.hidden_layers.is_empty() {
+                return Err(ConfigError::ValidationError(
+                    "hidden_layers cannot be empty".to_string(),
+                ));
+            }
+
+            for &layer_size in &self.model.hidden_layers {
+                if layer_size == 0 {
+                    return Err(ConfigError::ValidationError(
+                        "hidden layer size must be > 0".to_string(),
+                    ));
+                }
+            }
+
+            let valid_activations = ["relu", "sigmoid", "tanh", "leaky_relu"];
+            if !valid_activations.contains(&self.model.activation.as_str()) {
+                return Err(ConfigError::ValidationError(format!(
+                    "activation must be one of: {:?}",
+                    valid_activations
+                )));
+            }
         }
 
         if self.model.physics_features_dim == 0 {
@@ -674,28 +866,6 @@ impl Config {
             ));
         }
 
-        if self.model.hidden_layers.is_empty() {
-            return Err(ConfigError::ValidationError(
-                "hidden_layers cannot be empty".to_string(),
-            ));
-        }
-
-        for &layer_size in &self.model.hidden_layers {
-            if layer_size == 0 {
-                return Err(ConfigError::ValidationError(
-                    "hidden layer size must be > 0".to_string(),
-                ));
-            }
-        }
-
-        let valid_activations = ["relu", "sigmoid", "tanh", "leaky_relu"];
-        if !valid_activations.contains(&self.model.activation.as_str()) {
-            return Err(ConfigError::ValidationError(format!(
-                "activation must be one of: {:?}",
-                valid_activations
-            )));
-        }
-
         Ok(())
     }
 }
@@ -709,11 +879,12 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.training.epochs, 100);
+        assert_eq!(config.training.epochs, 80);
         assert_eq!(config.training.batch_size, 32);
         assert_eq!(config.training.learning_rate, 0.001);
-        assert_eq!(config.model.hidden_layers, vec![128, 64]);
-        assert_eq!(config.model.activation, "relu");
+        assert_eq!(config.model.architecture, "mobilenetv4_conv_small");
+        assert_eq!(config.model.input_channels, 3);
+        assert_eq!(config.model.pooling_mode, "freq_preserve");
     }
 
     #[test]
@@ -739,6 +910,8 @@ mod tests {
     #[test]
     fn test_config_validation_empty_hidden_layers() {
         let mut config = Config::default();
+        config.model.architecture = "durian_audio_cnn_small".to_string();
+        config.model.input_channels = 1;
         config.model.hidden_layers = vec![];
         assert!(config.validate().is_err());
     }
@@ -746,6 +919,8 @@ mod tests {
     #[test]
     fn test_config_validation_invalid_activation() {
         let mut config = Config::default();
+        config.model.architecture = "durian_audio_cnn_small".to_string();
+        config.model.input_channels = 1;
         config.model.activation = "invalid".to_string();
         assert!(config.validate().is_err());
     }
@@ -781,7 +956,7 @@ mod tests {
         assert_eq!(config.training.weight_decay, 0.0001);
         assert_eq!(config.training.label_smoothing, 0.05);
         assert_eq!(config.training.early_stopping_patience, 12);
-        assert_eq!(config.model.architecture, "durian_audio_cnn_small");
+        assert_eq!(config.model.architecture, "mobilenetv4_conv_small");
         assert_eq!(config.model.num_classes, 3);
     }
 
@@ -805,10 +980,12 @@ mod tests {
             let config = Config::load_default().unwrap();
 
             // Verify specific values from default.toml
-            assert_eq!(config.training.epochs, 120);
+            assert_eq!(config.training.epochs, 80);
             assert_eq!(config.training.learning_rate, 0.0005);
             assert_eq!(config.dsp.sample_rate, 22_050);
             assert_eq!(config.dataset.split_seed, 42);
+            assert_eq!(config.model.architecture, "mobilenetv4_conv_small");
+            assert_eq!(config.model.input_channels, 3);
         }
     }
 
@@ -1220,6 +1397,8 @@ mod tests {
     #[test]
     fn test_model_validation_zero_in_hidden_layers() {
         let mut config = Config::default();
+        config.model.architecture = "durian_audio_cnn_small".to_string();
+        config.model.input_channels = 1;
         config.model.hidden_layers = vec![128, 0, 64];
         assert!(config.validate().is_err());
 
@@ -1230,6 +1409,9 @@ mod tests {
     #[test]
     fn test_model_validation_uppercase_activation() {
         let mut config = Config::default();
+        config.model.architecture = "durian_audio_cnn_small".to_string();
+        config.model.input_channels = 1;
+        config.model.hidden_layers = vec![128, 64];
 
         config.model.activation = "ReLU".to_string();
         assert!(config.validate().is_err());

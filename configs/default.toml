@@ -15,26 +15,36 @@ top_db = 80.0
 data_dir = "data"
 iphone_metadata = "data/metadata_iphone.csv"
 android_metadata = "data/metadata_android.csv"
-train_ratio = 0.80
-val_ratio = 0.10
-test_ratio = 0.10
+train_ratio = 0.70
+val_ratio = 0.15
+test_ratio = 0.15
 split_seed = 42
 
 [training]
-epochs = 120
+epochs = 80
 batch_size = 32
 learning_rate = 0.0005
-weight_decay = 0.00005
-label_smoothing = 0.1
-early_stopping_patience = 20
+weight_decay = 0.0001
+label_smoothing = 0.05
+early_stopping_patience = 15
+stage1_epochs = 5
+stage1_learning_rate = 0.001
+backbone_lr_multiplier = 0.1
+stage2_min_epochs = 5
 
 [model]
-architecture = "durian_audio_cnn_small"
-input_channels = 1
+architecture = "mobilenetv4_conv_small"
+input_channels = 3
 input_height = 128
 input_width = 128
 physics_features_dim = 4
 num_classes = 3
-dropout = 0.4
+dropout = 0.3
+pooling_mode = "freq_preserve"
+freq_bands = 4
+head_proj_dim = 128
+use_pretrained = true
+pretrained_path = "pretrained/mobilenetv4_conv_small.burnpack"
+max_model_size_bytes = 20_000_000
 hidden_layers = [256, 128, 64]
 activation = "relu"

@@ -34,10 +34,14 @@ lcov.info
 cobertura.xml
 
 # Dataset
-data/
+data/*
+!*.csv
 
 # Local Development
 Development.md
 
 # Model Train
 artifacts/
+
+# Pretrained Weights
+pretrained/

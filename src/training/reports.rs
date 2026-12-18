@@ -1,0 +1,524 @@
+//! Layer 3: Training report generation and artifact export.
+//!
+//! This module exports comprehensive training artifacts including confusion matrices,
+//! training history, test predictions, metrics JSON, Markdown reports, and visualization
+//! dashboards (SVG/PNG) into a structured output directory.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use crate::dataset::PlatformTarget;
+
+use super::types::TrainingOutcome;
+use super::visualization::{render_confusion_matrix_png, render_confusion_matrix_svg};
+
+/// Exports comprehensive training and evaluation artifacts (Confusion Matrix CSV,
+/// Training History CSV, Test Predictions CSV, Metrics JSON, and Markdown Report)
+/// into `report_dir`.
+pub fn export_training_reports(
+    outcome: &TrainingOutcome,
+    config: &crate::config::Config,
+    split_tap_counts: (usize, usize, usize),
+    report_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(report_dir).with_context(|| {
+        format!(
+            "Failed to create report directory: {}",
+            report_dir.display()
+        )
+    })?;
+
+    let platform_name = match outcome.platform {
+        PlatformTarget::Iphone => "iPhone (iOS M4A)",
+        PlatformTarget::Android => "Android (WAV PCM)",
+    };
+    let class_names = ["Unripe", "Ripe", "Overripe"];
+    let mut generated_files = Vec::new();
+
+    // 1. Export confusion_matrix.csv (Recording-Level & Tap-Level Confusion Matrices + Per-Class Metrics)
+    let cm_csv_path = report_dir.join("confusion_matrix.csv");
+    {
+        let mut f = fs::File::create(&cm_csv_path)
+            .with_context(|| format!("Failed to create {}", cm_csv_path.display()))?;
+        let rec = &outcome.test_evaluation.recording_level;
+        let tap = &outcome.test_evaluation.tap_level;
+
+        writeln!(
+            f,
+            "# DurianSonic Evaluation Confusion Matrix & Classification Report ({})",
+            platform_name
+        )?;
+        writeln!(
+            f,
+            "# Best Epoch,{},Total Epochs Run,{}",
+            outcome.best_epoch, outcome.epochs_run
+        )?;
+        writeln!(f)?;
+
+        // Recording-level confusion matrix (counts)
+        writeln!(f, "Level,Actual_Class,Pred_Unripe,Pred_Ripe,Pred_Overripe,Total_Actual,Pred_Unripe_Pct,Pred_Ripe_Pct,Pred_Overripe_Pct")?;
+        for (r_idx, &cls_name) in class_names.iter().enumerate() {
+            let row = rec.confusion[r_idx];
+            let row_sum: usize = row.iter().sum();
+            let denom = row_sum.max(1) as f32;
+            writeln!(
+                f,
+                "Test_Recording_Level,{},{},{},{},{},{:.2}%,{:.2}%,{:.2}%",
+                cls_name,
+                row[0],
+                row[1],
+                row[2],
+                row_sum,
+                (row[0] as f32 / denom) * 100.0,
+                (row[1] as f32 / denom) * 100.0,
+                (row[2] as f32 / denom) * 100.0
+            )?;
+        }
+        for (r_idx, &cls_name) in class_names.iter().enumerate() {
+            let row = tap.confusion[r_idx];
+            let row_sum: usize = row.iter().sum();
+            let denom = row_sum.max(1) as f32;
+            writeln!(
+                f,
+                "Test_Tap_Level,{},{},{},{},{},{:.2}%,{:.2}%,{:.2}%",
+                cls_name,
+                row[0],
+                row[1],
+                row[2],
+                row_sum,
+                (row[0] as f32 / denom) * 100.0,
+                (row[1] as f32 / denom) * 100.0,
+                (row[2] as f32 / denom) * 100.0
+            )?;
+        }
+        writeln!(f)?;
+
+        // Per-class Precision / Recall / F1 table
+        writeln!(f, "Level,Class,Support,Precision,Recall,F1_Score")?;
+        for (c_idx, &cls_name) in class_names.iter().enumerate() {
+            let support: usize = rec.confusion[c_idx].iter().sum();
+            writeln!(
+                f,
+                "Test_Recording_Level,{},{},{:.4},{:.4},{:.4}",
+                cls_name,
+                support,
+                rec.per_class_precision[c_idx],
+                rec.per_class_recall[c_idx],
+                rec.per_class_f1[c_idx]
+            )?;
+        }
+        for (c_idx, &cls_name) in class_names.iter().enumerate() {
+            let support: usize = tap.confusion[c_idx].iter().sum();
+            writeln!(
+                f,
+                "Test_Tap_Level,{},{},{:.4},{:.4},{:.4}",
+                cls_name,
+                support,
+                tap.per_class_precision[c_idx],
+                tap.per_class_recall[c_idx],
+                tap.per_class_f1[c_idx]
+            )?;
+        }
+        writeln!(f)?;
+
+        // Summary metrics table
+        writeln!(
+            f,
+            "Level,Macro_F1,Balanced_Accuracy,Overall_Accuracy,Critical_FP_Ripe_Rate"
+        )?;
+        writeln!(
+            f,
+            "Test_Recording_Level,{:.4},{:.4},{:.4},{:.4}",
+            rec.macro_f1, rec.balanced_accuracy, rec.overall_accuracy, rec.critical_fp_ripe_rate
+        )?;
+        writeln!(
+            f,
+            "Test_Tap_Level,{:.4},{:.4},{:.4},{:.4}",
+            tap.macro_f1, tap.balanced_accuracy, tap.overall_accuracy, tap.critical_fp_ripe_rate
+        )?;
+        let val_rec = &outcome.val_evaluation.recording_level;
+        writeln!(
+            f,
+            "Val_Recording_Level,{:.4},{:.4},{:.4},{:.4}",
+            val_rec.macro_f1,
+            val_rec.balanced_accuracy,
+            val_rec.overall_accuracy,
+            val_rec.critical_fp_ripe_rate
+        )?;
+    }
+    generated_files.push(cm_csv_path);
+
+    // 2. Export training_history.csv (Epoch-by-Epoch Learning Curves)
+    let hist_csv_path = report_dir.join("training_history.csv");
+    {
+        let mut f = fs::File::create(&hist_csv_path)
+            .with_context(|| format!("Failed to create {}", hist_csv_path.display()))?;
+        writeln!(
+            f,
+            "epoch,learning_rate,train_loss,val_tap_macro_f1,val_tap_balanced_accuracy,val_tap_overall_accuracy,val_recording_macro_f1,val_recording_balanced_accuracy,val_recording_overall_accuracy,is_best_checkpoint"
+        )?;
+        for h in &outcome.epoch_history {
+            writeln!(
+                f,
+                "{},{:.6},{:.6},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{}",
+                h.epoch,
+                h.learning_rate,
+                h.train_loss,
+                h.val_tap_macro_f1,
+                h.val_tap_balanced_accuracy,
+                h.val_tap_overall_accuracy,
+                h.val_recording_macro_f1,
+                h.val_recording_balanced_accuracy,
+                h.val_recording_overall_accuracy,
+                h.is_best
+            )?;
+        }
+    }
+    generated_files.push(hist_csv_path);
+
+    // 3. Export test_predictions.csv (Fruit-by-Fruit Test Recording Predictions & Probabilities)
+    let pred_csv_path = report_dir.join("test_predictions.csv");
+    {
+        let mut f = fs::File::create(&pred_csv_path)
+            .with_context(|| format!("Failed to create {}", pred_csv_path.display()))?;
+        writeln!(
+            f,
+            "sample_num,fruit_id,num_taps,actual_class,predicted_class,is_correct,prob_unripe,prob_ripe,prob_overripe,confidence"
+        )?;
+        for p in &outcome.test_predictions {
+            writeln!(
+                f,
+                "{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4}",
+                p.sample_num,
+                p.fruit_id,
+                p.num_taps,
+                p.actual_class,
+                p.predicted_class,
+                p.is_correct,
+                p.prob_unripe,
+                p.prob_ripe,
+                p.prob_overripe,
+                p.confidence
+            )?;
+        }
+    }
+    generated_files.push(pred_csv_path);
+
+    // 4. Export metrics.json (Full Structured Machine-Readable Report)
+    let json_path = report_dir.join("metrics.json");
+    {
+        let payload = serde_json::json!({
+            "platform": platform_name,
+            "best_epoch": outcome.best_epoch,
+            "epochs_run": outcome.epochs_run,
+            "best_val_recording_macro_f1": outcome.best_val_recording_macro_f1,
+            "artifact_path": outcome.artifact_path.to_string_lossy(),
+            "artifact_size_bytes": outcome.artifact_size_bytes,
+            "artifact_size_mb": (outcome.artifact_size_bytes as f64) / 1_000_000.0,
+            "class_weights": {
+                "Unripe": outcome.class_weights[0],
+                "Ripe": outcome.class_weights[1],
+                "Overripe": outcome.class_weights[2],
+            },
+            "dataset_tap_windows": {
+                "train_taps": split_tap_counts.0,
+                "val_taps": split_tap_counts.1,
+                "test_taps": split_tap_counts.2,
+            },
+            "hyperparameters": {
+                "dsp": &config.dsp,
+                "dataset": &config.dataset,
+                "training": &config.training,
+                "model": &config.model,
+            },
+            "validation_evaluation": &outcome.val_evaluation,
+            "test_evaluation": &outcome.test_evaluation,
+            "epoch_history": &outcome.epoch_history,
+            "test_predictions": &outcome.test_predictions,
+        });
+        let json_str = serde_json::to_string_pretty(&payload)
+            .with_context(|| "Failed to serialize metrics.json")?;
+        fs::write(&json_path, json_str)
+            .with_context(|| format!("Failed to write {}", json_path.display()))?;
+    }
+    generated_files.push(json_path);
+
+    // 5. Export evaluation_report.md (Academic Markdown Report ready for presentation)
+    let md_path = report_dir.join("evaluation_report.md");
+    {
+        let mut f = fs::File::create(&md_path)
+            .with_context(|| format!("Failed to create {}", md_path.display()))?;
+        let rec = &outcome.test_evaluation.recording_level;
+        let tap = &outcome.test_evaluation.tap_level;
+        let val_rec = &outcome.val_evaluation.recording_level;
+
+        writeln!(
+            f,
+            "# Báo Cáo Kết Quả Huấn Luyện & Đánh Giá Mô Hình DurianSonic"
+        )?;
+        writeln!(f)?;
+        writeln!(f, "- **Nền tảng (Platform):** {}", platform_name)?;
+        writeln!(
+            f,
+            "- **Kiến trúc Mô hình:** `{}` (2D Log-Mel CNN 4-Band Frequency Pooling + 4D Acoustic Physics Branch)",
+            config.model.architecture
+        )?;
+        writeln!(
+            f,
+            "- **Checkpoint tốt nhất:** `{}` (Epoch `{}/{}`)",
+            outcome.artifact_path.display(),
+            outcome.best_epoch,
+            outcome.best_epoch
+        )?;
+        writeln!(
+            f,
+            "- **Kích thước Model:** `{:.2} MB` (`{}` bytes)",
+            (outcome.artifact_size_bytes as f64) / 1_000_000.0,
+            outcome.artifact_size_bytes
+        )?;
+        writeln!(
+            f,
+            "- **Số lượng cửa sổ xung gõ (0.8s Tap Windows):** Train = `{}` | Val = `{}` | Test = `{}`",
+            split_tap_counts.0, split_tap_counts.1, split_tap_counts.2
+        )?;
+        writeln!(f)?;
+
+        writeln!(f, "## 1. Tổng Hợp Chỉ Số Đánh Giá (Summary Metrics)")?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "| Cấp Độ Đánh Giá (Evaluation Level) | Macro F1-Score | Balanced Accuracy | Overall Accuracy | Critical FP Ripe Rate |"
+        )?;
+        writeln!(f, "| :--- | :---: | :---: | :---: | :---: |")?;
+        writeln!(
+            f,
+            "| **Test Set — Recording-Level (Entropy Voting)** | **{:.4}** ({:.2}%) | **{:.4}** ({:.2}%) | **{:.4}** ({:.2}%) | **{:.4}** ({:.2}%) |",
+            rec.macro_f1,
+            rec.macro_f1 * 100.0,
+            rec.balanced_accuracy,
+            rec.balanced_accuracy * 100.0,
+            rec.overall_accuracy,
+            rec.overall_accuracy * 100.0,
+            rec.critical_fp_ripe_rate,
+            rec.critical_fp_ripe_rate * 100.0
+        )?;
+        writeln!(
+            f,
+            "| **Test Set — Tap-Level (Individual 0.8s Taps)** | {:.4} ({:.2}%) | {:.4} ({:.2}%) | {:.4} ({:.2}%) | {:.4} ({:.2}%) |",
+            tap.macro_f1,
+            tap.macro_f1 * 100.0,
+            tap.balanced_accuracy,
+            tap.balanced_accuracy * 100.0,
+            tap.overall_accuracy,
+            tap.overall_accuracy * 100.0,
+            tap.critical_fp_ripe_rate,
+            tap.critical_fp_ripe_rate * 100.0
+        )?;
+        writeln!(
+            f,
+            "| **Validation Set — Recording-Level (Best Epoch {})** | {:.4} ({:.2}%) | {:.4} ({:.2}%) | {:.4} ({:.2}%) | {:.4} ({:.2}%) |",
+            outcome.best_epoch,
+            val_rec.macro_f1,
+            val_rec.macro_f1 * 100.0,
+            val_rec.balanced_accuracy,
+            val_rec.balanced_accuracy * 100.0,
+            val_rec.overall_accuracy,
+            val_rec.overall_accuracy * 100.0,
+            val_rec.critical_fp_ripe_rate,
+            val_rec.critical_fp_ripe_rate * 100.0
+        )?;
+        writeln!(f)?;
+
+        writeln!(
+            f,
+            "## 2. Ma Trận Nhầm Lẫn Trên Tập Test — Cấp Độ Trái/Bản Thu (Recording-Level Confusion Matrix)"
+        )?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "![Biểu đồ Ma Trận Nhầm Lẫn (Confusion Matrix Heatmap)](confusion_matrix.png)"
+        )?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "| Nhãn Thực Tế \\ Dự Đoán | Dự đoán: Unripe | Dự đoán: Ripe | Dự đoán: Overripe | Tổng Mẫu Thực Tế |"
+        )?;
+        writeln!(f, "| :--- | :---: | :---: | :---: | :---: |")?;
+        for (r_idx, &cls_name) in class_names.iter().enumerate() {
+            let row = rec.confusion[r_idx];
+            let row_sum: usize = row.iter().sum();
+            let denom = row_sum.max(1) as f32;
+            writeln!(
+                f,
+                "| **Thực tế: {}** | {} ({:.1}%) | {} ({:.1}%) | {} ({:.1}%) | **{}** |",
+                cls_name,
+                row[0],
+                (row[0] as f32 / denom) * 100.0,
+                row[1],
+                (row[1] as f32 / denom) * 100.0,
+                row[2],
+                (row[2] as f32 / denom) * 100.0,
+                row_sum
+            )?;
+        }
+        writeln!(f)?;
+
+        writeln!(
+            f,
+            "### Chỉ Số Chi Tiết Từng Lớp (Recording-Level Per-Class Metrics)"
+        )?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "| Lớp Độ Chín (Class) | Số Mẫu (Support) | Precision | Recall | F1-Score |"
+        )?;
+        writeln!(f, "| :--- | :---: | :---: | :---: | :---: |")?;
+        for (c_idx, &cls_name) in class_names.iter().enumerate() {
+            let support: usize = rec.confusion[c_idx].iter().sum();
+            writeln!(
+                f,
+                "| **{}** | {} | {:.4} ({:.2}%) | {:.4} ({:.2}%) | **{:.4}** ({:.2}%) |",
+                cls_name,
+                support,
+                rec.per_class_precision[c_idx],
+                rec.per_class_precision[c_idx] * 100.0,
+                rec.per_class_recall[c_idx],
+                rec.per_class_recall[c_idx] * 100.0,
+                rec.per_class_f1[c_idx],
+                rec.per_class_f1[c_idx] * 100.0
+            )?;
+        }
+        writeln!(f)?;
+
+        writeln!(
+            f,
+            "## 3. Ma Trận Nhầm Lẫn Trên Tập Test — Cấp Độ Từng Cú Gõ (Tap-Level Confusion Matrix)"
+        )?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "| Nhãn Thực Tế \\ Dự Đoán | Dự đoán: Unripe | Dự đoán: Ripe | Dự đoán: Overripe | Tổng Xung Gõ |"
+        )?;
+        writeln!(f, "| :--- | :---: | :---: | :---: | :---: |")?;
+        for (r_idx, &cls_name) in class_names.iter().enumerate() {
+            let row = tap.confusion[r_idx];
+            let row_sum: usize = row.iter().sum();
+            let denom = row_sum.max(1) as f32;
+            writeln!(
+                f,
+                "| **Thực tế: {}** | {} ({:.1}%) | {} ({:.1}%) | {} ({:.1}%) | **{}** |",
+                cls_name,
+                row[0],
+                (row[0] as f32 / denom) * 100.0,
+                row[1],
+                (row[1] as f32 / denom) * 100.0,
+                row[2],
+                (row[2] as f32 / denom) * 100.0,
+                row_sum
+            )?;
+        }
+        writeln!(f)?;
+
+        writeln!(
+            f,
+            "## 4. Thông Số Cấu Hình Huấn Luyện & DSP (Hyperparameters)"
+        )?;
+        writeln!(f)?;
+        writeln!(f, "| Nhóm | Tham Số | Giá Trị |")?;
+        writeln!(f, "| :--- | :--- | :--- |")?;
+        writeln!(
+            f,
+            "| **DSP** | Sample Rate / Window / Pre-Onset | `{} Hz` / `{:.2}s` / `{:.2}s` |",
+            config.dsp.sample_rate, config.dsp.window_sec, config.dsp.pre_onset_sec
+        )?;
+        writeln!(
+            f,
+            "| **DSP** | STFT (`n_fft` / `hop_length` / `n_mels`) | `{}` / `{}` / `{}` (`{:.0}–{:.0} Hz`, `top_db = {:.0} dB`) |",
+            config.dsp.n_fft,
+            config.dsp.hop_length,
+            config.dsp.n_mels,
+            config.dsp.fmin,
+            config.dsp.fmax,
+            config.dsp.top_db
+        )?;
+        writeln!(
+            f,
+            "| **Dataset** | Tỷ lệ chia theo `fruit_id` (Train / Val / Test) | `{:.0}% / {:.0}% / {:.0}%` (`seed = {}`) |",
+            config.dataset.train_ratio * 100.0,
+            config.dataset.val_ratio * 100.0,
+            config.dataset.test_ratio * 100.0,
+            config.dataset.split_seed
+        )?;
+        writeln!(
+            f,
+            "| **Training** | Optimizer / Base LR / Weight Decay | `AdamW (Cosine Warmup)` / `{}` / `{}` |",
+            config.training.learning_rate, config.training.weight_decay
+        )?;
+        writeln!(
+            f,
+            "| **Training** | Batch Size / Max Epochs / Patience | `{}` / `{}` / `{}` |",
+            config.training.batch_size,
+            config.training.epochs,
+            config.training.early_stopping_patience
+        )?;
+        writeln!(
+            f,
+            "| **Training** | Label Smoothing / Dropout | `{}` / `{}` |",
+            config.training.label_smoothing, config.model.dropout
+        )?;
+        writeln!(
+            f,
+            "| **Class Weights** | Raw Platform Inverse Frequency `[Unripe, Ripe, Overripe]` | `[{:.3}, {:.3}, {:.3}]` |",
+            outcome.class_weights[0], outcome.class_weights[1], outcome.class_weights[2]
+        )?;
+        writeln!(f)?;
+
+        writeln!(
+            f,
+            "## 5. Bảng Dự Đoán Chi Tiết Từng Bản Thu Trên Tập Test (Recording-Level Predictions)"
+        )?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "| Sample # | Fruit ID | Nhãn Thực Tế | Dự Đoán | Kết Quả | Số Cú Gõ | P(Unripe) | P(Ripe) | P(Overripe) | Độ Tự Tin |"
+        )?;
+        writeln!(
+            f,
+            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+        )?;
+        for p in &outcome.test_predictions {
+            writeln!(
+                f,
+                "| `{:03}` | `{}` | {} | **{}** | {} | {} | {:.3} | {:.3} | {:.3} | {:.1}% |",
+                p.sample_num,
+                p.fruit_id,
+                p.actual_class,
+                p.predicted_class,
+                if p.is_correct { "ĐÚNG" } else { "SAI" },
+                p.num_taps,
+                p.prob_unripe,
+                p.prob_ripe,
+                p.prob_overripe,
+                p.confidence * 100.0
+            )?;
+        }
+    }
+    generated_files.push(md_path);
+
+    // 6. Export confusion_matrix.svg (High-resolution vector Confusion Matrix image)
+    let svg_path = report_dir.join("confusion_matrix.svg");
+    if render_confusion_matrix_svg(outcome, platform_name, &svg_path).is_ok() {
+        generated_files.push(svg_path);
+    }
+
+    // 7. Export confusion_matrix.png (High-resolution raster PNG heatmap image)
+    let png_path = report_dir.join("confusion_matrix.png");
+    if render_confusion_matrix_png(outcome, platform_name, &png_path).is_ok() {
+        generated_files.push(png_path);
+    }
+
+    Ok(generated_files)
+}
