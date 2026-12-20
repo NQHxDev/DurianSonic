@@ -9,10 +9,7 @@ use std::path::PathBuf;
 
 use burn::tensor::{Int, Tensor};
 
-use crate::dataset::PlatformTarget;
-
-// Re-export RipenessLabel for use by training submodules
-pub use crate::dataset::RipenessLabel;
+use crate::dataset::{PlatformTarget, RipenessLabel};
 
 /// Represents a single extracted 0.8s tap window after Phase 2 DSP feature extraction.
 ///

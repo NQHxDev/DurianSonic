@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tracing::warn;
 
+use crate::augment::{add_background_noise, apply_onset_jitter};
 use crate::dataset::{AudioMetadataRecord, RipenessLabel};
 use crate::dsp::{
     build_mel_filterbank, decode_audio_to_mono, detect_onset_centers, extract_tap_features,
@@ -154,30 +155,19 @@ pub fn extract_tap_samples_from_waveform(
                 };
                 extract_tap_features(&window, &spec_cfg, mel_basis)
             } else {
-                // Minority oversampled replica: For now, extract from slightly jittered window
-                // TODO: Re-enable apply_onset_jitter and add_background_noise when available
+                // Minority oversampled replica with onset jitter and background noise
                 // Broader cross-device augmentations (spectral tilt, noise-floor/gating, SpecAugment)
                 // are applied symmetrically to all 3 classes on-the-fly during training.
                 match label {
                     RipenessLabel::Ripe | RipenessLabel::Overripe => {
-                        // Temporary: use same window with small offset instead of jitter
-                        let offset =
-                            (replica_idx as isize * 100).min(max_jitter_samples as isize) as usize;
-                        let jittered_center = center_sample
-                            .saturating_add(offset)
-                            .min(samples.len().saturating_sub(1));
-                        let raw_start = jittered_center.saturating_sub(pre_len);
-                        let window = if samples.len() < win_len {
-                            let copy_start = raw_start.min(samples.len());
-                            let available = samples.len() - copy_start;
-                            let mut padded = vec![0.0; win_len];
-                            padded[..available].copy_from_slice(&samples[copy_start..]);
-                            normalize_peak(&padded)
-                        } else {
-                            let start = raw_start.min(samples.len() - win_len);
-                            normalize_peak(&samples[start..start + win_len])
-                        };
-                        extract_tap_features(&window, &spec_cfg, mel_basis)
+                        let jittered_window = apply_onset_jitter(
+                            samples,
+                            center_sample,
+                            max_jitter_samples,
+                            &impulse_cfg,
+                        );
+                        let noisy_window = add_background_noise(&jittered_window, 15.0, 35.0);
+                        extract_tap_features(&noisy_window, &spec_cfg, mel_basis)
                     }
                     RipenessLabel::Unripe => unreachable!("Unripe only has 1 replica"),
                 }

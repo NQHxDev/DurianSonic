@@ -271,7 +271,7 @@ pub fn export_training_reports(
             "- **Checkpoint tốt nhất:** `{}` (Epoch `{}/{}`)",
             outcome.artifact_path.display(),
             outcome.best_epoch,
-            outcome.best_epoch
+            outcome.epochs_run
         )?;
         writeln!(
             f,
@@ -521,4 +521,136 @@ pub fn export_training_reports(
     }
 
     Ok(generated_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::training::types::{
+        DualLevelEvaluation, EpochHistoryEntry, EvaluationReport, RecordingPredictionDetail,
+    };
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_export_training_reports_generates_png_and_svg_images() {
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let report_dir = temp_dir.path().join("reports");
+
+        let sample_eval = EvaluationReport {
+            confusion: [[8, 1, 0], [1, 7, 1], [0, 1, 6]],
+            per_class_precision: [0.8889, 0.7778, 0.8571],
+            per_class_recall: [0.8889, 0.7778, 0.8571],
+            per_class_f1: [0.8889, 0.7778, 0.8571],
+            macro_f1: 0.8413,
+            balanced_accuracy: 0.8413,
+            overall_accuracy: 0.84,
+            critical_fp_ripe_rate: 0.1111,
+        };
+        let dual_eval = DualLevelEvaluation {
+            tap_level: sample_eval.clone(),
+            recording_level: sample_eval,
+        };
+
+        let outcome = TrainingOutcome {
+            platform: PlatformTarget::Iphone,
+            class_weights: [0.548, 1.419, 2.129],
+            best_epoch: 2,
+            epochs_run: 4,
+            best_val_recording_macro_f1: 0.8413,
+            artifact_path: report_dir.join("model_epoch_2.mpk"),
+            artifact_size_bytes: 11_000_000,
+            val_evaluation: dual_eval.clone(),
+            test_evaluation: dual_eval,
+            epoch_history: vec![
+                EpochHistoryEntry {
+                    epoch: 1,
+                    learning_rate: 0.001,
+                    train_loss: 1.05,
+                    val_tap_macro_f1: 0.72,
+                    val_tap_balanced_accuracy: 0.71,
+                    val_tap_overall_accuracy: 0.73,
+                    val_recording_macro_f1: 0.75,
+                    val_recording_balanced_accuracy: 0.74,
+                    val_recording_overall_accuracy: 0.76,
+                    is_best: true,
+                },
+                EpochHistoryEntry {
+                    epoch: 2,
+                    learning_rate: 0.0008,
+                    train_loss: 0.62,
+                    val_tap_macro_f1: 0.84,
+                    val_tap_balanced_accuracy: 0.84,
+                    val_tap_overall_accuracy: 0.84,
+                    val_recording_macro_f1: 0.8413,
+                    val_recording_balanced_accuracy: 0.8413,
+                    val_recording_overall_accuracy: 0.84,
+                    is_best: true,
+                },
+            ],
+            test_predictions: vec![RecordingPredictionDetail {
+                sample_num: 1,
+                fruit_id: 10,
+                actual_class: "Ripe".to_string(),
+                predicted_class: "Ripe".to_string(),
+                is_correct: true,
+                num_taps: 5,
+                prob_unripe: 0.05,
+                prob_ripe: 0.90,
+                prob_overripe: 0.05,
+                confidence: 0.90,
+            }],
+            report_files: Vec::new(),
+            init_mode: "imagenet_pretrained".to_string(),
+            pretrained_source: Some("pretrained/mobilenetv4_conv_small.burnpack".to_string()),
+            split_seed: 42,
+            train_fruit_ids: vec![1, 2, 3],
+            val_fruit_ids: vec![4, 5],
+            test_fruit_ids: vec![10],
+            excluded_fruit_ids: Vec::new(),
+        };
+
+        let config = Config::default();
+        let files = export_training_reports(&outcome, &config, (120, 30, 25), &report_dir)
+            .expect("export_training_reports should succeed");
+
+        assert_eq!(files.len(), 7, "Should generate all 7 report artifacts");
+
+        for expected in [
+            "confusion_matrix.csv",
+            "training_history.csv",
+            "test_predictions.csv",
+            "metrics.json",
+            "evaluation_report.md",
+            "confusion_matrix.svg",
+            "confusion_matrix.png",
+        ] {
+            let p = report_dir.join(expected);
+            assert!(p.exists(), "Expected artifact missing: {}", expected);
+            assert!(
+                fs::metadata(&p).unwrap().len() > 0,
+                "Expected artifact empty: {}",
+                expected
+            );
+        }
+
+        // Verify SVG structure
+        let svg = fs::read_to_string(report_dir.join("confusion_matrix.svg")).unwrap();
+        assert!(svg.contains("<svg") && svg.contains("</svg>"));
+
+        // Verify PNG magic signature
+        let png = fs::read(report_dir.join("confusion_matrix.png")).unwrap();
+        assert!(png.len() > 8);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Verify metrics.json parses cleanly and records epoch metadata
+        let metrics_raw = fs::read_to_string(report_dir.join("metrics.json")).unwrap();
+        let metrics: serde_json::Value = serde_json::from_str(&metrics_raw).unwrap();
+        assert_eq!(metrics["best_epoch"], 2);
+        assert_eq!(metrics["epochs_run"], 4);
+
+        // Verify evaluation_report.md formats best_epoch/epochs_run accurately
+        let md = fs::read_to_string(report_dir.join("evaluation_report.md")).unwrap();
+        assert!(md.contains("(Epoch `2/4`)"));
+    }
 }

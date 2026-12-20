@@ -1,4 +1,4 @@
-use super::batch::{collate_tap_batch_3ch, ChannelNormStats};
+use super::batch::collate_tap_batch_3ch;
 use super::evaluation::{evaluate_model, evaluate_model_with_details};
 use super::loss::weighted_cross_entropy_loss;
 use super::optim::{
@@ -12,6 +12,7 @@ use crate::augment::{
     apply_noise_floor_augment_with_rng, apply_spec_augment_with_rng, apply_spectral_tilt_with_rng,
 };
 use crate::dataset::PlatformTarget;
+use crate::dsp::ChannelNormStats;
 use crate::model::DurianMobileNetV4;
 use anyhow::{Context, Result};
 use burn::tensor::Device;
@@ -715,5 +716,381 @@ mod tests {
         assert!(tap_report.balanced_accuracy >= 0.0 && tap_report.balanced_accuracy <= 1.0);
         assert!(rec_report.macro_f1 >= 0.0 && rec_report.macro_f1 <= 1.0);
         assert!(rec_report.balanced_accuracy >= 0.0 && rec_report.balanced_accuracy <= 1.0);
+    }
+
+    #[test]
+    fn test_durian_mobilenetv4_freeze_unfreeze_and_gradient_split() {
+        use crate::model::PoolingMode;
+        use burn::optim::AdamWConfig;
+
+        let device = Device::flex().autodiff();
+        let model = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 64, 3, 0.0, &device);
+
+        let samples: Vec<TapSample> = (0..4)
+            .map(|i| TapSample {
+                fruit_id: (i + 1) as u32,
+                sample_num: (i + 1) as u32,
+                tap_index: 0,
+                mel_data: (0..16_384)
+                    .map(|j| ((i * 17 + j) % 100) as f32 / 100.0)
+                    .collect(),
+                physics_feats: [0.2, 0.4, 0.6, 0.8],
+                label: match i % 3 {
+                    0 => RipenessLabel::Unripe,
+                    1 => RipenessLabel::Ripe,
+                    _ => RipenessLabel::Overripe,
+                },
+            })
+            .collect();
+        let norm_stats = super::super::batch::compute_channel_norm_stats(&samples);
+        let targets: Vec<usize> = samples.iter().map(|s| s.label as usize).collect();
+
+        // Stage 1: freeze backbone -> backbone stem weights must remain unchanged after step
+        let mut frozen_model = model.freeze_backbone();
+        let before_stem: Vec<f32> = frozen_model
+            .backbone
+            .conv_stem
+            .conv
+            .weight
+            .val()
+            .to_data()
+            .iter::<f32>()
+            .collect();
+        let before_head: Vec<f32> = frozen_model
+            .head
+            .fc_out
+            .weight
+            .val()
+            .to_data()
+            .iter::<f32>()
+            .collect();
+
+        let batch = collate_tap_batch_3ch(&samples, &norm_stats, &device);
+        let logits = frozen_model.forward(batch.mel_specs, batch.phys_feats);
+        let loss = weighted_cross_entropy_loss(logits, &targets, &[1.0, 1.0, 1.0], 0.05, &device);
+        let grads = loss.backward();
+        let (bb_grads_frozen, head_grads_frozen) =
+            split_gradients_by_backbone(grads, &frozen_model);
+        assert_eq!(
+            bb_grads_frozen.len(),
+            0,
+            "Frozen backbone must have 0 grads"
+        );
+        assert!(
+            !head_grads_frozen.is_empty(),
+            "Unfrozen head must have non-zero grads"
+        );
+
+        let mut head_optim = AdamWConfig::new().init();
+        frozen_model.head = head_optim.step(1e-2, frozen_model.head, head_grads_frozen);
+
+        let after_stem_frozen: Vec<f32> = frozen_model
+            .backbone
+            .conv_stem
+            .conv
+            .weight
+            .val()
+            .to_data()
+            .iter::<f32>()
+            .collect();
+        let after_head_frozen: Vec<f32> = frozen_model
+            .head
+            .fc_out
+            .weight
+            .val()
+            .to_data()
+            .iter::<f32>()
+            .collect();
+        assert_eq!(
+            before_stem, after_stem_frozen,
+            "Backbone weights must stay invariant when frozen"
+        );
+        assert_ne!(
+            before_head, after_head_frozen,
+            "Head weights must update in Stage 1"
+        );
+
+        // Stage 2: unfreeze backbone -> both backbone and head receive gradients
+        let unfrozen_model = frozen_model.unfreeze_backbone();
+        let batch2 = collate_tap_batch_3ch(&samples, &norm_stats, &device);
+        let logits2 = unfrozen_model.forward(batch2.mel_specs, batch2.phys_feats);
+        let loss2 = weighted_cross_entropy_loss(logits2, &targets, &[1.0, 1.0, 1.0], 0.05, &device);
+        let grads2 = loss2.backward();
+        let (bb_grads_unfrozen, head_grads_unfrozen) =
+            split_gradients_by_backbone(grads2, &unfrozen_model);
+        assert!(
+            !bb_grads_unfrozen.is_empty(),
+            "Unfrozen backbone must receive gradients in Stage 2"
+        );
+        assert!(
+            !head_grads_unfrozen.is_empty(),
+            "Head must receive gradients in Stage 2"
+        );
+    }
+
+    #[test]
+    fn test_stage2_differential_lr_scales_backbone_step_size() {
+        use crate::model::PoolingMode;
+        use burn::optim::AdamWConfig;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let init_path = temp_dir.path().join("init_diff_lr.mpk");
+
+        let base_model = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 64, 3, 0.0, &device);
+        base_model
+            .save_mpk(&init_path)
+            .expect("Failed to save base checkpoint");
+
+        let mut model_low_bb = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 64, 3, 0.0, &device)
+            .load_mpk(&init_path, &device)
+            .expect("Failed to load checkpoint for low-LR model");
+        let mut model_full_bb = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 64, 3, 0.0, &device)
+            .load_mpk(&init_path, &device)
+            .expect("Failed to load checkpoint for full-LR model");
+
+        let samples: Vec<TapSample> = (0..4)
+            .map(|i| TapSample {
+                fruit_id: (i + 1) as u32,
+                sample_num: (i + 1) as u32,
+                tap_index: 0,
+                mel_data: (0..16_384)
+                    .map(|j| ((i * 23 + j) % 97) as f32 / 97.0)
+                    .collect(),
+                physics_feats: [0.15, 0.35, 0.55, 0.75],
+                label: match i % 3 {
+                    0 => RipenessLabel::Unripe,
+                    1 => RipenessLabel::Ripe,
+                    _ => RipenessLabel::Overripe,
+                },
+            })
+            .collect();
+        let norm_stats = super::super::batch::compute_channel_norm_stats(&samples);
+        let targets: Vec<usize> = samples.iter().map(|s| s.label as usize).collect();
+
+        let init_stem: Vec<f32> = model_low_bb
+            .backbone
+            .conv_stem
+            .conv
+            .weight
+            .val()
+            .to_data()
+            .iter::<f32>()
+            .collect();
+
+        let head_lr = 1e-2_f64;
+
+        // Model A: 0.1x differential backbone LR
+        let batch_a = collate_tap_batch_3ch(&samples, &norm_stats, &device);
+        let loss_a = weighted_cross_entropy_loss(
+            model_low_bb.forward(batch_a.mel_specs, batch_a.phys_feats),
+            &targets,
+            &[1.0, 1.0, 1.0],
+            0.05,
+            &device,
+        );
+        let (bb_g_a, head_g_a) = split_gradients_by_backbone(loss_a.backward(), &model_low_bb);
+        let mut bb_opt_a = AdamWConfig::new().with_weight_decay(0.0).init();
+        let mut head_opt_a = AdamWConfig::new().with_weight_decay(0.0).init();
+        model_low_bb.backbone = bb_opt_a.step(head_lr * 0.1, model_low_bb.backbone, bb_g_a);
+        model_low_bb.head = head_opt_a.step(head_lr, model_low_bb.head, head_g_a);
+
+        // Model B: 1.0x full backbone LR
+        let batch_b = collate_tap_batch_3ch(&samples, &norm_stats, &device);
+        let loss_b = weighted_cross_entropy_loss(
+            model_full_bb.forward(batch_b.mel_specs, batch_b.phys_feats),
+            &targets,
+            &[1.0, 1.0, 1.0],
+            0.05,
+            &device,
+        );
+        let (bb_g_b, head_g_b) = split_gradients_by_backbone(loss_b.backward(), &model_full_bb);
+        let mut bb_opt_b = AdamWConfig::new().with_weight_decay(0.0).init();
+        let mut head_opt_b = AdamWConfig::new().with_weight_decay(0.0).init();
+        model_full_bb.backbone = bb_opt_b.step(head_lr, model_full_bb.backbone, bb_g_b);
+        model_full_bb.head = head_opt_b.step(head_lr, model_full_bb.head, head_g_b);
+
+        let stem_a: Vec<f32> = model_low_bb
+            .backbone
+            .conv_stem
+            .conv
+            .weight
+            .val()
+            .to_data()
+            .iter::<f32>()
+            .collect();
+        let stem_b: Vec<f32> = model_full_bb
+            .backbone
+            .conv_stem
+            .conv
+            .weight
+            .val()
+            .to_data()
+            .iter::<f32>()
+            .collect();
+
+        let delta_low: f32 = init_stem
+            .iter()
+            .zip(stem_a.iter())
+            .map(|(x, y)| (x - y).abs())
+            .sum();
+        let delta_full: f32 = init_stem
+            .iter()
+            .zip(stem_b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .sum();
+
+        assert!(
+            delta_low > 0.0,
+            "Differential backbone step must be non-zero"
+        );
+        assert!(
+            delta_full > delta_low * 5.0,
+            "1.0x backbone LR delta ({}) must be much larger than 0.1x delta ({})",
+            delta_full,
+            delta_low
+        );
+    }
+
+    #[test]
+    fn test_train_model_on_splits_two_stage_and_trailing_b1_skip() {
+        use crate::model::PoolingMode;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let checkpoint_dir = temp_dir.path().join("checkpoints_two_stage");
+        fs::create_dir_all(&checkpoint_dir).expect("Failed to create checkpoint dir");
+
+        // 5 train samples with batch_size = 4 produces chunks [4, 1], exercising trailing B==1 skip
+        let make_sample = |id: u32, label: RipenessLabel| TapSample {
+            fruit_id: id,
+            sample_num: id,
+            tap_index: 0,
+            mel_data: vec![0.4 + (label as usize as f32) * 0.1; 16_384],
+            physics_feats: [0.3, 0.4, 0.5, 0.6],
+            label,
+        };
+
+        let train_samples = vec![
+            make_sample(1, RipenessLabel::Unripe),
+            make_sample(2, RipenessLabel::Unripe),
+            make_sample(3, RipenessLabel::Ripe),
+            make_sample(4, RipenessLabel::Ripe),
+            make_sample(5, RipenessLabel::Overripe),
+        ];
+        let val_samples = vec![
+            make_sample(10, RipenessLabel::Unripe),
+            make_sample(11, RipenessLabel::Ripe),
+            make_sample(12, RipenessLabel::Overripe),
+        ];
+        let test_samples = vec![
+            make_sample(20, RipenessLabel::Unripe),
+            make_sample(21, RipenessLabel::Ripe),
+            make_sample(22, RipenessLabel::Overripe),
+        ];
+
+        let mut config = Config::default();
+        config.model.use_pretrained = true;
+        config.training.epochs = 2;
+        config.training.stage1_epochs = 1;
+        config.training.stage2_min_epochs = 1;
+        config.training.batch_size = 4;
+        config.training.early_stopping_patience = 1;
+
+        let model = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 64, 3, 0.0, &device);
+        let norm_stats = super::super::batch::compute_channel_norm_stats(&train_samples);
+        let splits = DataSplits {
+            train: &train_samples,
+            val: &val_samples,
+            test: &test_samples,
+        };
+
+        let outcome = train_model_on_splits(
+            model,
+            &splits,
+            &norm_stats,
+            &[1.0, 1.0, 1.0],
+            &config,
+            &checkpoint_dir,
+            &device,
+        )
+        .expect("Two-stage training with trailing B==1 batch should succeed");
+
+        assert_eq!(outcome.epochs_run, 2);
+        assert_eq!(outcome.epoch_history.len(), 2);
+        assert!(outcome.artifact_path.exists());
+        // All 3 held-out test recordings must be evaluated despite B==1 skipping in Train
+        assert_eq!(outcome.test_predictions.len(), 3);
+    }
+
+    #[test]
+    fn test_train_model_on_splits_random_init_runs_end_to_end() {
+        use crate::model::PoolingMode;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let checkpoint_dir = temp_dir.path().join("checkpoints_random_init");
+        fs::create_dir_all(&checkpoint_dir).expect("Failed to create checkpoint dir");
+
+        let make_sample = |id: u32, label: RipenessLabel| TapSample {
+            fruit_id: id,
+            sample_num: id,
+            tap_index: 0,
+            mel_data: vec![0.3 + (label as usize as f32) * 0.15; 16_384],
+            physics_feats: [0.25, 0.5, 0.75, 0.9],
+            label,
+        };
+
+        let train_samples = vec![
+            make_sample(1, RipenessLabel::Unripe),
+            make_sample(2, RipenessLabel::Unripe),
+            make_sample(3, RipenessLabel::Ripe),
+            make_sample(4, RipenessLabel::Ripe),
+            make_sample(5, RipenessLabel::Overripe),
+            make_sample(6, RipenessLabel::Overripe),
+        ];
+        let val_samples = vec![
+            make_sample(10, RipenessLabel::Unripe),
+            make_sample(11, RipenessLabel::Ripe),
+            make_sample(12, RipenessLabel::Overripe),
+        ];
+        let test_samples = vec![
+            make_sample(20, RipenessLabel::Unripe),
+            make_sample(21, RipenessLabel::Ripe),
+            make_sample(22, RipenessLabel::Overripe),
+        ];
+
+        let mut config = Config::default();
+        config.model.use_pretrained = false;
+        // Stage 1 epochs should be bypassed to 0 when use_pretrained is false
+        config.training.stage1_epochs = 5;
+        config.training.epochs = 2;
+        config.training.batch_size = 3;
+        config.training.early_stopping_patience = 5;
+
+        let model = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 64, 3, 0.0, &device);
+        let norm_stats = super::super::batch::compute_channel_norm_stats(&train_samples);
+        let splits = DataSplits {
+            train: &train_samples,
+            val: &val_samples,
+            test: &test_samples,
+        };
+
+        let outcome = train_model_on_splits(
+            model,
+            &splits,
+            &norm_stats,
+            &[1.0, 1.0, 1.0],
+            &config,
+            &checkpoint_dir,
+            &device,
+        )
+        .expect("RandomInit single-stage training should succeed end-to-end");
+
+        assert_eq!(outcome.epochs_run, 2);
+        assert_eq!(outcome.epoch_history.len(), 2);
+        assert!(outcome.artifact_path.exists());
+        assert!(outcome.test_evaluation.recording_level.macro_f1.is_finite());
+        assert_eq!(outcome.test_predictions.len(), 3);
     }
 }

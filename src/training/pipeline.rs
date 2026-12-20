@@ -693,4 +693,79 @@ mod tests {
             result.err()
         );
     }
+
+    fn make_source_metadata(train_fruit_ids: Vec<u32>) -> crate::model::ModelBundleMetadata {
+        crate::model::ModelBundleMetadata {
+            schema_version: 2,
+            architecture: "mobilenetv4_conv_small".to_string(),
+            input_channels: 3,
+            input_height: 128,
+            input_width: 128,
+            num_classes: 3,
+            pooling_mode: "freq_preserve".to_string(),
+            freq_bands: Some(4),
+            head_proj_dim: 128,
+            physics_features_dim: 4,
+            num_parameters: 2_720_000,
+            artifact_size_bytes: 10_900_000,
+            channel_norm_mean: [0.0, 0.0, 0.0],
+            channel_norm_std: [1.0, 1.0, 1.0],
+            init_mode: "imagenet_pretrained".to_string(),
+            pretrained_source: Some("pretrained/mobilenetv4_conv_small.burnpack".to_string()),
+            trained_platform: "android".to_string(),
+            split_seed: 42,
+            train_fruit_ids,
+            val_fruit_ids: vec![100, 101],
+            test_fruit_ids: vec![200, 201],
+            excluded_fruit_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn test_verify_cross_platform_anti_leakage_pass() {
+        let source_meta = make_source_metadata(vec![1, 2, 3, 4, 5]);
+        let result = verify_cross_platform_anti_leakage(&source_meta, &[10, 11], &[20, 21]);
+        assert!(
+            result.is_ok(),
+            "Disjoint fruit_ids must pass anti-leakage gate"
+        );
+    }
+
+    #[test]
+    fn test_verify_cross_platform_anti_leakage_fail_val_overlap() {
+        let source_meta = make_source_metadata(vec![1, 2, 3, 10]);
+        let err = verify_cross_platform_anti_leakage(&source_meta, &[10, 11], &[20, 21])
+            .expect_err("Overlap with target_val_fruit_ids must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("1 fruit_id(s)"), "Unexpected error: {}", msg);
+        assert!(
+            msg.contains("10"),
+            "Error should report overlapping id 10: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_verify_cross_platform_anti_leakage_fail_test_overlap() {
+        let source_meta = make_source_metadata(vec![1, 2, 3, 21]);
+        let err = verify_cross_platform_anti_leakage(&source_meta, &[10, 11], &[20, 21])
+            .expect_err("Overlap with target_test_fruit_ids must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("1 fruit_id(s)"), "Unexpected error: {}", msg);
+        assert!(
+            msg.contains("21"),
+            "Error should report overlapping id 21: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_verify_cross_platform_anti_leakage_fail_multiple_overlaps() {
+        let source_meta = make_source_metadata(vec![1, 10, 11, 20, 30]);
+        let err = verify_cross_platform_anti_leakage(&source_meta, &[10, 11], &[20, 21])
+            .expect_err("Multiple overlaps across val and test must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("3 fruit_id(s)"), "Unexpected error: {}", msg);
+        assert!(msg.contains("10") && msg.contains("11") && msg.contains("20"));
+    }
 }

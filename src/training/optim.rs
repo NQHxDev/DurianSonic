@@ -252,4 +252,56 @@ mod tests {
         assert_eq!(schedule.get_rate(10), 0.05);
         assert_eq!(schedule.get_rate(20), 0.025);
     }
+
+    #[test]
+    fn test_two_stage_config_fields_exist() {
+        let config = crate::config::Config::default();
+
+        assert_eq!(config.training.stage1_epochs, 5);
+        assert!((config.training.stage1_learning_rate - 0.001).abs() < 1e-12);
+        assert!((config.training.backbone_lr_multiplier - 0.1).abs() < 1e-12);
+        assert_eq!(config.training.stage2_min_epochs, 5);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_compute_stage_learning_rates_schedule() {
+        // Stage 1: head trains at stage1_lr while backbone LR is frozen at 0.0
+        for epoch in 1..=5 {
+            let (head_lr, backbone_lr) =
+                compute_stage_learning_rates(epoch, 25, 5, 1e-3, 5e-4, 0.1);
+            assert!((head_lr - 1e-3).abs() < 1e-12);
+            assert_eq!(backbone_lr, 0.0);
+        }
+
+        // Stage 2 warmup (stage2_total = 20 >= 6 -> 3-epoch linear warmup from 0.5x to 1.0x)
+        let (h6, b6) = compute_stage_learning_rates(6, 25, 5, 1e-3, 5e-4, 0.1);
+        let (h7, b7) = compute_stage_learning_rates(7, 25, 5, 1e-3, 5e-4, 0.1);
+        let (h8, b8) = compute_stage_learning_rates(8, 25, 5, 1e-3, 5e-4, 0.1);
+        assert!((h6 - 5e-4 * 0.5).abs() < 1e-12);
+        assert!((h7 - 5e-4 * 0.75).abs() < 1e-12);
+        assert!((h8 - 5e-4).abs() < 1e-12);
+        assert!((b6 - h6 * 0.1).abs() < 1e-12);
+        assert!((b7 - h7 * 0.1).abs() < 1e-12);
+        assert!((b8 - h8 * 0.1).abs() < 1e-12);
+
+        // Stage 2 cosine decay approaches 0.05 * learning_rate at final epoch
+        let (h_mid, b_mid) = compute_stage_learning_rates(16, 25, 5, 1e-3, 5e-4, 0.1);
+        let (h_end, b_end) = compute_stage_learning_rates(25, 25, 5, 1e-3, 5e-4, 0.1);
+        assert!(h_mid < h8 && h_mid > h_end);
+        assert!((h_end - 5e-4 * 0.05).abs() < 1e-12);
+        assert!((b_mid - h_mid * 0.1).abs() < 1e-12);
+        assert!((b_end - h_end * 0.1).abs() < 1e-12);
+
+        // Single-stage RandomInit bypass (effective_stage1_epochs == 0, multiplier == 1.0)
+        let (rh1, rb1) = compute_stage_learning_rates(1, 10, 0, 1e-3, 1e-3, 1.0);
+        let (rh3, rb3) = compute_stage_learning_rates(3, 10, 0, 1e-3, 1e-3, 1.0);
+        let (rh10, rb10) = compute_stage_learning_rates(10, 10, 0, 1e-3, 1e-3, 1.0);
+        assert!(rh1 < rh3);
+        assert!((rh3 - 1e-3).abs() < 1e-12);
+        assert!((rh10 - 1e-3 * 0.05).abs() < 1e-12);
+        assert!((rb1 - rh1).abs() < 1e-12);
+        assert!((rb3 - rh3).abs() < 1e-12);
+        assert!((rb10 - rh10).abs() < 1e-12);
+    }
 }

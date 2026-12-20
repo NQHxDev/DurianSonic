@@ -9,13 +9,14 @@ use std::collections::BTreeMap;
 use burn::module::Module;
 use burn::tensor::Device;
 
+use crate::dataset::RipenessLabel;
 use crate::dsp::ChannelNormStats;
 use crate::model::DurianMobileNetV4;
 
 use super::aggregation::aggregate_recording_probabilities;
 use super::batch::collate_tap_batch_3ch;
 use super::metrics::ConfusionMatrix3x3;
-use super::types::{DualLevelEvaluation, RecordingPredictionDetail, RipenessLabel, TapSample};
+use super::types::{DualLevelEvaluation, RecordingPredictionDetail, TapSample};
 
 /// Evaluates model with both dual-level metrics and per-recording prediction details.
 ///
