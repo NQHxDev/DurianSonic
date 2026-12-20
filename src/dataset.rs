@@ -244,11 +244,53 @@ pub fn compute_class_weights(class_counts: &[usize; 3]) -> [f32; 3] {
     weights
 }
 
-/// Partition dataset by physical fruit_id with stratified group splitting
+/// Infer the recording source / domain batch of an audio metadata record so
+/// stratified group splitting preserves balanced representation across hardware
+/// and collection batches (e.g., 48 kHz stereo Batch 1, 16 kHz mono Batch 2,
+/// ScreenRecording Batch 3, and newly added Android recordings) while keeping
+/// single-source datasets (such as iPhone) in a single default source (`0`).
+pub fn infer_recording_source(record: &AudioMetadataRecord) -> u8 {
+    if record.original_filename.starts_with("new_android/") {
+        3
+    } else if record.original_filename.starts_with("ScreenRecording_") {
+        2
+    } else if record.filename.ends_with("_android.wav") && record.file_size_bytes >= 1_500_000 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Extract the physical fruit tag number from batch filenames containing a `_T<digits>` suffix
+/// before the file extension (e.g., `0268_chuagia_T251.wav` or
+/// `new_android/chin/0268_chin_T251.wav` -> `Some(251)`).
 ///
-/// Groups recordings by fruit_id, assigns each fruit to a stratum based on rarest
-/// ripeness class (Overripe > Ripe > Unripe), shuffles deterministically per stratum,
-/// and partitions into Train/Val/Test ensuring zero fruit_id overlap.
+/// Used during anti-leakage group splitting so recordings of the same physical fruit captured
+/// across different collection batches cannot split across Train/Val/Test even if assigned
+/// different sequential `fruit_id` numbers when batches were appended.
+pub fn extract_physical_fruit_tag(original_filename: &str) -> Option<u32> {
+    let base = original_filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(original_filename);
+    let stem = match base.rsplit_once('.') {
+        Some((s, _)) => s,
+        None => base,
+    };
+    let (_, digits) = stem.rsplit_once("_T")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// Partition dataset by physical fruit with source- and class-aware stratified group splitting
+///
+/// Groups recordings by canonical physical fruit identity — unifying both identical `fruit_id`
+/// values and shared physical `_T<digits>` fruit tags across batches — assigns each physical
+/// fruit to a stratum based on `(recording_source_group, rarest_ripeness_class)` (priority:
+/// Overripe > Ripe > Unripe), shuffles deterministically per stratum, and partitions into
+/// Train/Val/Test ensuring zero physical fruit overlap and balanced batch representation.
 ///
 /// # Examples
 ///
@@ -258,7 +300,7 @@ pub fn compute_class_weights(class_counts: &[usize; 3]) -> [f32; 3] {
 /// let records = vec![/* ... */];
 /// let splits = stratified_group_split_by_fruit(&records, 0.70, 0.15, 42).unwrap();
 ///
-/// // Zero fruit_id overlap between splits
+/// // Zero fruit_id and physical fruit tag overlap between splits
 /// // 123 train fruits, 26 val fruits, 26 test fruits for iPhone dataset
 /// ```
 pub fn stratified_group_split_by_fruit(
@@ -280,24 +322,82 @@ pub fn stratified_group_split_by_fruit(
         anyhow::bail!("train_ratio + val_ratio must be < 1.0");
     }
 
-    // Group records by fruit_id using BTreeMap for deterministic iteration
-    let mut fruit_groups: BTreeMap<u32, Vec<AudioMetadataRecord>> = BTreeMap::new();
+    // Build Union-Find over fruit_ids so recordings sharing either the same CSV fruit_id
+    // OR the same physical `_T<digits>` fruit tag across batches are unified into one group.
+    let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
     for record in records {
-        fruit_groups
-            .entry(record.fruit_id)
-            .or_default()
-            .push(record.clone());
+        parent.entry(record.fruit_id).or_insert(record.fruit_id);
     }
 
-    // Assign each fruit to a stratum based on rarest ripeness class
-    // Priority: Overripe (2) > Ripe (1) > Unripe (0)
-    let mut strata: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
+    fn find_root(parent: &mut BTreeMap<u32, u32>, mut x: u32) -> u32 {
+        let mut root = x;
+        while let Some(&p) = parent.get(&root) {
+            if p == root {
+                break;
+            }
+            root = p;
+        }
+        while let Some(&p) = parent.get(&x) {
+            if p == root {
+                break;
+            }
+            parent.insert(x, root);
+            x = p;
+        }
+        root
+    }
 
-    for (fruit_id, fruit_records) in &fruit_groups {
+    fn union_fids(parent: &mut BTreeMap<u32, u32>, a: u32, b: u32) {
+        let ra = find_root(parent, a);
+        let rb = find_root(parent, b);
+        if ra != rb {
+            // Always attach the larger root under the smaller root for deterministic keys
+            if ra < rb {
+                parent.insert(rb, ra);
+            } else {
+                parent.insert(ra, rb);
+            }
+        }
+    }
+
+    let mut tag_first_fid: BTreeMap<u32, u32> = BTreeMap::new();
+    for record in records {
+        if let Some(tag) = extract_physical_fruit_tag(&record.original_filename) {
+            if let Some(&first_fid) = tag_first_fid.get(&tag) {
+                union_fids(&mut parent, first_fid, record.fruit_id);
+            } else {
+                tag_first_fid.insert(tag, record.fruit_id);
+            }
+        }
+    }
+
+    // Group records by canonical physical fruit root using BTreeMap for deterministic iteration
+    let mut fruit_groups: BTreeMap<u32, Vec<AudioMetadataRecord>> = BTreeMap::new();
+    for record in records {
+        let root = find_root(&mut parent, record.fruit_id);
+        fruit_groups.entry(root).or_default().push(record.clone());
+    }
+
+    // Assign each physical fruit group to a stratum based on (recording_source, rarest ripeness class)
+    // Priority: Overripe (2) > Ripe (1) > Unripe (0)
+    // Multi-batch physical fruits (spanning >1 recording source) use dedicated stratum source `4`
+    // so both single-batch and multi-batch physical fruits stratify cleanly across Train/Val/Test.
+    let mut strata: BTreeMap<(u8, u8), Vec<u32>> = BTreeMap::new();
+
+    for (group_id, fruit_records) in &fruit_groups {
         let mut has_overripe = false;
         let mut has_ripe = false;
+        let mut first_source: Option<u8> = None;
+        let mut multi_source = false;
 
         for record in fruit_records {
+            let src = infer_recording_source(record);
+            match first_source {
+                None => first_source = Some(src),
+                Some(prev) if prev != src => multi_source = true,
+                _ => {}
+            }
+
             if let Ok(label) = record.label() {
                 match label {
                     RipenessLabel::Overripe => has_overripe = true,
@@ -307,8 +407,14 @@ pub fn stratified_group_split_by_fruit(
             }
         }
 
-        // Assign to rarest class stratum
-        let stratum = if has_overripe {
+        let source_stratum = if multi_source {
+            4
+        } else {
+            first_source.unwrap_or(0)
+        };
+
+        // Assign to (source, rarest class) stratum
+        let class_stratum = if has_overripe {
             2
         } else if has_ripe {
             1
@@ -316,7 +422,10 @@ pub fn stratified_group_split_by_fruit(
             0
         };
 
-        strata.entry(stratum).or_default().push(*fruit_id);
+        strata
+            .entry((source_stratum, class_stratum))
+            .or_default()
+            .push(*group_id);
     }
 
     // Shuffle and partition each stratum
@@ -325,22 +434,28 @@ pub fn stratified_group_split_by_fruit(
     let mut val_fruit_ids = HashSet::new();
     let mut test_fruit_ids = HashSet::new();
 
-    for (_stratum, mut fruit_ids) in strata {
-        fruit_ids.shuffle(&mut rng);
+    for (_stratum, mut group_ids) in strata {
+        group_ids.shuffle(&mut rng);
 
-        let n = fruit_ids.len();
-        let n_train = (n as f32 * train_ratio).round() as usize;
-        let n_val = (n as f32 * val_ratio).round() as usize;
+        let n = group_ids.len();
+        let n_train = ((n as f64) * (train_ratio as f64) + 1e-5).round() as usize;
+        let n_val = ((n as f64) * (val_ratio as f64) + 1e-5).round() as usize;
         let n_val = n_val.min(n - n_train); // Ensure we don't exceed n
         let _n_test = n - n_train - n_val;
 
-        for (i, fruit_id) in fruit_ids.iter().enumerate() {
-            if i < n_train {
-                train_fruit_ids.insert(*fruit_id);
+        for (i, group_id) in group_ids.iter().enumerate() {
+            let target_set = if i < n_train {
+                &mut train_fruit_ids
             } else if i < n_train + n_val {
-                val_fruit_ids.insert(*fruit_id);
+                &mut val_fruit_ids
             } else {
-                test_fruit_ids.insert(*fruit_id);
+                &mut test_fruit_ids
+            };
+
+            if let Some(group_records) = fruit_groups.get(group_id) {
+                for r in group_records {
+                    target_set.insert(r.fruit_id);
+                }
             }
         }
     }
@@ -414,7 +529,7 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
 /// Validates metadata integrity through sequential checks:
 /// 1. CSV parsing
 /// 2. Contiguous sample_num (1..=N)
-/// 3. Valid fruit_id (1..=175)
+/// 3. Valid fruit_id (>= 1)
 /// 4. Valid RipenessLabel
 /// 5. File existence and exact byte size match
 /// 6. Optional SHA-256 hash uniqueness (when verify_sha256 = true)
@@ -470,10 +585,10 @@ pub fn load_and_verify_metadata(
             );
         }
 
-        // Check 2: Valid fruit_id (1..=175)
-        if !(1..=175).contains(&record.fruit_id) {
+        // Check 2: Valid fruit_id (>= 1)
+        if record.fruit_id == 0 {
             anyhow::bail!(
-                "Invalid fruit_id at row {}: {}. fruit_id must be in range 1..=175.",
+                "Invalid fruit_id at row {}: {}. fruit_id must be >= 1.",
                 row_index + 1,
                 record.fruit_id
             );
@@ -829,24 +944,24 @@ mod tests {
     }
 
     #[test]
-    fn test_load_metadata_fruit_id_upper_bound() {
+    fn test_load_metadata_fruit_id_large_values_supported() {
         let temp_dir = TempDir::new().unwrap();
-        let csv_path = temp_dir.path().join("fruit_id_too_high.csv");
+        let csv_path = temp_dir.path().join("fruit_id_large.csv");
         let audio_dir = temp_dir.path().join("audio");
         fs::create_dir(&audio_dir).unwrap();
+        fs::write(audio_dir.join("file1.wav"), vec![0u8; 100]).unwrap();
 
-        // fruit_id 176 exceeds upper bound (must be 1..=175)
+        // Large fruit_id values (e.g., > 1283) should be accepted as the dataset grows
         fs::write(
             &csv_path,
             "sample_num,fruit_id,ripeness,filename,original_filename,file_size_bytes,file_date\n\
-             1,176,Unripe,file1.m4a,orig1.m4a,100,2024-01-01\n",
+             1,3513,Unripe,file1.wav,new_android/non/file1.wav,100,2026-12-15\n",
         )
         .unwrap();
 
-        let result = load_and_verify_metadata(&csv_path, &audio_dir, false);
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("fruit_id") && err_msg.contains("175"));
+        let (records, report) = load_and_verify_metadata(&csv_path, &audio_dir, false).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(report.unique_fruits, 1);
     }
 
     #[test]
@@ -969,10 +1084,10 @@ mod tests {
             let result = load_and_verify_metadata(csv_path, audio_dir, true);
 
             if let Ok((records, report)) = result {
-                assert_eq!(report.total_files, 175);
-                assert_eq!(report.unique_fruits, 175);
-                assert_eq!(report.class_counts, [95, 38, 42]);
-                assert_eq!(records.len(), 175);
+                assert_eq!(report.total_files, 3525);
+                assert_eq!(report.unique_fruits, 3513);
+                assert_eq!(report.class_counts, [2009, 838, 678]);
+                assert_eq!(records.len(), 3525);
             }
         }
     }
@@ -1411,6 +1526,35 @@ mod tests {
                 assert!(train_fruits.is_disjoint(&val_fruits));
                 assert!(train_fruits.is_disjoint(&test_fruits));
                 assert!(val_fruits.is_disjoint(&test_fruits));
+
+                // Verify zero physical _T<digits> tag leakage across splits
+                let train_tags: HashSet<u32> = splits
+                    .train
+                    .iter()
+                    .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                    .collect();
+                let val_tags: HashSet<u32> = splits
+                    .val
+                    .iter()
+                    .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                    .collect();
+                let test_tags: HashSet<u32> = splits
+                    .test
+                    .iter()
+                    .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                    .collect();
+                assert!(
+                    train_tags.is_disjoint(&val_tags),
+                    "Train and Val splits must have zero shared physical _T tags"
+                );
+                assert!(
+                    train_tags.is_disjoint(&test_tags),
+                    "Train and Test splits must have zero shared physical _T tags"
+                );
+                assert!(
+                    val_tags.is_disjoint(&test_tags),
+                    "Val and Test splits must have zero shared physical _T tags"
+                );
             }
         }
     }
@@ -1428,28 +1572,157 @@ mod tests {
                 let val_fruits: HashSet<u32> = splits.val.iter().map(|r| r.fruit_id).collect();
                 let test_fruits: HashSet<u32> = splits.test.iter().map(|r| r.fruit_id).collect();
 
-                // Verify expected cardinalities for Android dataset
+                // Verify expected cardinalities for Android dataset (3513 unique fruits)
+                let total_fruits = train_fruits.len() + val_fruits.len() + test_fruits.len();
                 assert_eq!(
-                    train_fruits.len(),
-                    123,
-                    "Android train should have 123 unique fruits"
+                    total_fruits, 3513,
+                    "Android splits should cover all 3513 unique fruits"
                 );
-                assert_eq!(
-                    val_fruits.len(),
-                    26,
-                    "Android val should have 26 unique fruits"
+                let train_ratio = train_fruits.len() as f64 / total_fruits as f64;
+                let val_ratio = val_fruits.len() as f64 / total_fruits as f64;
+                let test_ratio = test_fruits.len() as f64 / total_fruits as f64;
+                assert!(
+                    (train_ratio - 0.70).abs() < 0.01,
+                    "Android train ratio should be ~70%, got {:.4}",
+                    train_ratio
                 );
-                assert_eq!(
-                    test_fruits.len(),
-                    26,
-                    "Android test should have 26 unique fruits"
+                assert!(
+                    (val_ratio - 0.15).abs() < 0.01,
+                    "Android val ratio should be ~15%, got {:.4}",
+                    val_ratio
                 );
+                assert!(
+                    (test_ratio - 0.15).abs() < 0.01,
+                    "Android test ratio should be ~15%, got {:.4}",
+                    test_ratio
+                );
+
+                // Verify all 4 recording sources are represented in Train, Val, and Test
+                for (name, split) in [
+                    ("train", &splits.train),
+                    ("val", &splits.val),
+                    ("test", &splits.test),
+                ] {
+                    let sources: HashSet<u8> = split.iter().map(infer_recording_source).collect();
+                    assert_eq!(
+                        sources.len(),
+                        4,
+                        "Android {} split should contain all 4 recording sources, got {:?}",
+                        name,
+                        sources
+                    );
+                }
 
                 // Verify zero fruit_id overlap
                 assert!(train_fruits.is_disjoint(&val_fruits));
                 assert!(train_fruits.is_disjoint(&test_fruits));
                 assert!(val_fruits.is_disjoint(&test_fruits));
+
+                // Verify zero physical _T<digits> tag leakage across splits
+                let train_tags: HashSet<u32> = splits
+                    .train
+                    .iter()
+                    .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                    .collect();
+                let val_tags: HashSet<u32> = splits
+                    .val
+                    .iter()
+                    .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                    .collect();
+                let test_tags: HashSet<u32> = splits
+                    .test
+                    .iter()
+                    .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                    .collect();
+                assert!(
+                    train_tags.is_disjoint(&val_tags),
+                    "Train and Val splits must have zero shared physical _T tags"
+                );
+                assert!(
+                    train_tags.is_disjoint(&test_tags),
+                    "Train and Test splits must have zero shared physical _T tags"
+                );
+                assert!(
+                    val_tags.is_disjoint(&test_tags),
+                    "Val and Test splits must have zero shared physical _T tags"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn test_extract_physical_fruit_tag_patterns() {
+        assert_eq!(extract_physical_fruit_tag("0001_non_T01.wav"), Some(1));
+        assert_eq!(
+            extract_physical_fruit_tag("0268_chuagia_T251.wav"),
+            Some(251)
+        );
+        assert_eq!(
+            extract_physical_fruit_tag("new_android/chin/0268_chin_T251.wav"),
+            Some(251)
+        );
+        assert_eq!(extract_physical_fruit_tag("IM_CA_UN_1.wav"), None);
+        assert_eq!(
+            extract_physical_fruit_tag("ScreenRecording_11-27-2026 18-47-51_1.wav"),
+            None
+        );
+        assert_eq!(extract_physical_fruit_tag("8-UN.m4a"), None);
+        assert_eq!(extract_physical_fruit_tag("bad_T.wav"), None);
+        assert_eq!(extract_physical_fruit_tag("bad_T12a.wav"), None);
+    }
+
+    #[test]
+    fn test_split_merges_shared_physical_t_tag_across_different_fruit_ids() {
+        let mut records = Vec::new();
+        let mut sample_num = 1;
+        // 10 physical fruits T251..T260 recorded in both Batch2 (fid 1..10) and new_android (fid 101..110)
+        for idx in 0..10u32 {
+            let tid = 251 + idx;
+            records.push(AudioMetadataRecord {
+                sample_num,
+                fruit_id: 1 + idx,
+                ripeness: "Unripe".to_string(),
+                filename: format!("durian_{:03}_unripe_android.wav", sample_num),
+                original_filename: format!("{:04}_chuagia_T{}.wav", 268 + idx, tid),
+                file_size_bytes: 200_000,
+                file_date: "2026-11-27 07:31:52".to_string(),
+            });
+            sample_num += 1;
+            records.push(AudioMetadataRecord {
+                sample_num,
+                fruit_id: 101 + idx,
+                ripeness: "Ripe".to_string(),
+                filename: format!("durian_{:03}_ripe_android.wav", sample_num),
+                original_filename: format!("new_android/chin/{:04}_chin_T{}.wav", 268 + idx, tid),
+                file_size_bytes: 220_000,
+                file_date: "2026-12-14 23:48:02".to_string(),
+            });
+            sample_num += 1;
+        }
+
+        for seed in [42, 7, 123] {
+            let splits = stratified_group_split_by_fruit(&records, 0.70, 0.15, seed).unwrap();
+
+            let train_tags: HashSet<u32> = splits
+                .train
+                .iter()
+                .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                .collect();
+            let val_tags: HashSet<u32> = splits
+                .val
+                .iter()
+                .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                .collect();
+            let test_tags: HashSet<u32> = splits
+                .test
+                .iter()
+                .filter_map(|r| extract_physical_fruit_tag(&r.original_filename))
+                .collect();
+
+            assert!(train_tags.is_disjoint(&val_tags));
+            assert!(train_tags.is_disjoint(&test_tags));
+            assert!(val_tags.is_disjoint(&test_tags));
+            assert_eq!(train_tags.len() + val_tags.len() + test_tags.len(), 10);
         }
     }
 

@@ -137,6 +137,35 @@ pub fn add_background_noise(window: &[f32], min_snr_db: f32, max_snr_db: f32) ->
     normalize_peak(&noisy)
 }
 
+/// Apply linear spectral tilt across Mel frequency bands using a caller-provided RNG.
+pub fn apply_spectral_tilt_with_rng<R: rand::Rng + ?Sized>(
+    mel_spec: &mut Array2<f32>,
+    max_tilt_db: f32,
+    top_db: f32,
+    rng: &mut R,
+) {
+    use rand::RngExt;
+
+    let (n_mels, _n_frames) = mel_spec.dim();
+
+    if max_tilt_db == 0.0 || !max_tilt_db.is_finite() || top_db <= 0.0 || n_mels <= 1 {
+        for val in mel_spec.iter_mut() {
+            *val = val.clamp(0.0, 1.0);
+        }
+        return;
+    }
+
+    let bound = max_tilt_db.abs();
+    let tilt_db = rng.random_range(-bound..=bound);
+
+    for m in 0..n_mels {
+        let delta = (tilt_db / top_db) * (2.0 * m as f32 / (n_mels - 1) as f32 - 1.0);
+        for t in 0..mel_spec.ncols() {
+            mel_spec[[m, t]] = (mel_spec[[m, t]] + delta).clamp(0.0, 1.0);
+        }
+    }
+}
+
 /// Apply linear spectral tilt across Mel frequency bands.
 ///
 /// Samples a random tilt_db in [-max_tilt_db, +max_tilt_db] and adds a linear
@@ -160,24 +189,105 @@ pub fn add_background_noise(window: &[f32], min_snr_db: f32, max_snr_db: f32) ->
 /// assert!(mel_spec.iter().all(|&x| x >= 0.0 && x <= 1.0));
 /// ```
 pub fn apply_spectral_tilt(mel_spec: &mut Array2<f32>, max_tilt_db: f32, top_db: f32) {
-    use rand::{rng, RngExt};
+    let mut rng = rand::rng();
+    apply_spectral_tilt_with_rng(mel_spec, max_tilt_db, top_db, &mut rng);
+}
 
-    let (n_mels, _n_frames) = mel_spec.dim();
+/// Apply physically valid cross-device noise-floor augmentation on a normalized Log-Mel spectrogram
+/// using a caller-provided RNG.
+///
+/// Simulates recording-device and environment variations without shifting resonance frequencies
+/// or stretching temporal decay:
+/// - **Soft noise-gating (50%)**: smoothly attenuates quiet background bins below a sampled
+///   threshold (`0.12..0.32`) to simulate noise-gated microphones (e.g., screen-recording or AGC paths)
+///   while leaving high-energy tap resonance peaks untouched.
+/// - **Ambient floor elevation (50%)**: adds stationary broadband power in the log-power domain
+///   at a sampled floor level (`0.05..0.24`), simulating noisier orchard environments.
+///
+/// All values remain strictly within `[0.0, 1.0]`. Operates in-place.
+pub fn apply_noise_floor_augment_with_rng<R: rand::Rng + ?Sized>(
+    mel_spec: &mut Array2<f32>,
+    top_db: f32,
+    rng: &mut R,
+) {
+    use rand::RngExt;
 
-    if max_tilt_db == 0.0 || !max_tilt_db.is_finite() || top_db <= 0.0 || n_mels <= 1 {
-        for val in mel_spec.iter_mut() {
-            *val = val.clamp(0.0, 1.0);
-        }
+    if mel_spec.is_empty() || !top_db.is_finite() || top_db <= 0.0 {
         return;
     }
 
-    let bound = max_tilt_db.abs();
-    let tilt_db = rng().random_range(-bound..=bound);
+    if rng.random_range(0..2) == 0 {
+        // Soft-knee noise gate: depresses quiet background bins while preserving peaks >= gate
+        let gate: f32 = rng.random_range(0.12..=0.32);
+        let atten: f32 = rng.random_range(0.15..=0.55);
+        for val in mel_spec.iter_mut() {
+            let v = val.clamp(0.0, 1.0);
+            if v < gate {
+                let ratio = v / gate;
+                *val = (v * (atten + (1.0 - atten) * ratio)).clamp(0.0, 1.0);
+            } else {
+                *val = v;
+            }
+        }
+    } else {
+        // Power-domain ambient floor addition: 10^(v * top_db / 10) + 10^(floor * top_db / 10)
+        let floor: f32 = rng.random_range(0.05..=0.24);
+        let scale = top_db / 10.0; // 8.0 for top_db = 80.0
+        for val in mel_spec.iter_mut() {
+            let v = val.clamp(0.0, 1.0);
+            let hi = v.max(floor);
+            let diff = (v - floor).abs();
+            let lifted = hi + (1.0 + 10.0_f32.powf(-scale * diff)).log10() / scale;
+            *val = lifted.clamp(0.0, 1.0);
+        }
+    }
+}
 
-    for m in 0..n_mels {
-        let delta = (tilt_db / top_db) * (2.0 * m as f32 / (n_mels - 1) as f32 - 1.0);
-        for t in 0..mel_spec.ncols() {
-            mel_spec[[m, t]] = (mel_spec[[m, t]] + delta).clamp(0.0, 1.0);
+/// Apply physically valid cross-device noise-floor augmentation using thread-local RNG.
+pub fn apply_noise_floor_augment(mel_spec: &mut Array2<f32>, top_db: f32) {
+    let mut rng = rand::rng();
+    apply_noise_floor_augment_with_rng(mel_spec, top_db, &mut rng);
+}
+
+/// Apply SpecAugment frequency and time masking using a caller-provided RNG.
+pub fn apply_spec_augment_with_rng<R: rand::Rng + ?Sized>(
+    mel_spec: &mut Array2<f32>,
+    max_freq_mask: usize,
+    max_time_mask: usize,
+    noise_floor_val: f32,
+    rng: &mut R,
+) {
+    use rand::RngExt;
+
+    let (n_mels, n_frames) = mel_spec.dim();
+
+    if n_mels < 4 || n_frames < 4 {
+        return;
+    }
+
+    let f_bound = max_freq_mask.min(n_mels / 4);
+    if f_bound > 0 {
+        let f_mask = rng.random_range(0..=f_bound);
+        if f_mask > 0 && f_mask < n_mels {
+            let f0 = rng.random_range(0..(n_mels - f_mask));
+            for f in f0..(f0 + f_mask) {
+                for t in 0..n_frames {
+                    mel_spec[[f, t]] = noise_floor_val;
+                }
+            }
+        }
+    }
+
+    let t_bound = max_time_mask.min(n_frames / 4);
+    if t_bound > 0 {
+        let t_mask = rng.random_range(0..=t_bound);
+        if t_mask > 0 && t_mask < n_frames {
+            let t0 = rng.random_range(0..(n_frames - t_mask));
+            for f in 0..n_mels {
+                for t in t0..(t0 + t_mask) {
+                    mel_spec[[f, t]] = noise_floor_val;
+                }
+            }
         }
     }
 }
@@ -211,39 +321,14 @@ pub fn apply_spec_augment(
     max_time_mask: usize,
     noise_floor_val: f32,
 ) {
-    use rand::{rng, RngExt};
-
-    let (n_mels, n_frames) = mel_spec.dim();
-
-    if n_mels < 4 || n_frames < 4 {
-        return;
-    }
-
-    let f_bound = max_freq_mask.min(n_mels / 4);
-    if f_bound > 0 {
-        let f_mask = rng().random_range(0..=f_bound);
-        if f_mask > 0 && f_mask < n_mels {
-            let f0 = rng().random_range(0..(n_mels - f_mask));
-            for f in f0..(f0 + f_mask) {
-                for t in 0..n_frames {
-                    mel_spec[[f, t]] = noise_floor_val;
-                }
-            }
-        }
-    }
-
-    let t_bound = max_time_mask.min(n_frames / 4);
-    if t_bound > 0 {
-        let t_mask = rng().random_range(0..=t_bound);
-        if t_mask > 0 && t_mask < n_frames {
-            let t0 = rng().random_range(0..(n_frames - t_mask));
-            for f in 0..n_mels {
-                for t in t0..(t0 + t_mask) {
-                    mel_spec[[f, t]] = noise_floor_val;
-                }
-            }
-        }
-    }
+    let mut rng = rand::rng();
+    apply_spec_augment_with_rng(
+        mel_spec,
+        max_freq_mask,
+        max_time_mask,
+        noise_floor_val,
+        &mut rng,
+    );
 }
 
 #[cfg(test)]
@@ -510,5 +595,40 @@ mod tests {
         let mut mel_spec = Array2::<f32>::from_elem((3, 3), 0.5);
         apply_spec_augment(&mut mel_spec, 12, 16, 0.0);
         assert!(mel_spec.iter().all(|&x| (0.0..=1.0).contains(&x)));
+    }
+
+    #[test]
+    fn test_noise_floor_augment_bounds_determinism_and_peak_preservation() {
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha8Rng;
+
+        let mut base = Array2::<f32>::from_elem((128, 128), 0.08);
+        base[[20, 30]] = 0.95; // Strong tap resonance peak
+
+        for seed in 0..10u64 {
+            let mut spec_a = base.clone();
+            let mut spec_b = base.clone();
+            let mut rng_a = ChaCha8Rng::seed_from_u64(seed);
+            let mut rng_b = ChaCha8Rng::seed_from_u64(seed);
+
+            apply_noise_floor_augment_with_rng(&mut spec_a, 80.0, &mut rng_a);
+            apply_noise_floor_augment_with_rng(&mut spec_b, 80.0, &mut rng_b);
+
+            assert_eq!(
+                spec_a, spec_b,
+                "Seeded noise-floor augment must be deterministic"
+            );
+            assert!(
+                spec_a
+                    .iter()
+                    .all(|&x| x.is_finite() && (0.0..=1.0).contains(&x)),
+                "Augmented spectrogram must remain finite and in [0.0, 1.0]"
+            );
+            assert!(
+                (spec_a[[20, 30]] - 0.95).abs() < 1e-3,
+                "Strong resonance peak must remain preserved, got {}",
+                spec_a[[20, 30]]
+            );
+        }
     }
 }

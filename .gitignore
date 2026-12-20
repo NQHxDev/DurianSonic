@@ -34,10 +34,20 @@ lcov.info
 cobertura.xml
 
 # Dataset
-data/
+data/*
+!*.csv
 
 # Local Development
 Development.md
 
 # Model Train
 artifacts/
+
+# Pretrained Weights
+pretrained/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so

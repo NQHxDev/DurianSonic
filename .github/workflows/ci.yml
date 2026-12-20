@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rustfmt.toml'
@@ -17,6 +18,7 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rustfmt.toml'
@@ -85,10 +87,20 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
 
+  training-arch-audit:
+    name: Training Architecture Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: python3 scripts/verify_training_modules.py
+
   build:
     name: Build Release
     runs-on: ubuntu-latest
-    needs: [check, test, coverage, fmt, clippy]
+    needs: [check, test, coverage, fmt, clippy, training-arch-audit]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
