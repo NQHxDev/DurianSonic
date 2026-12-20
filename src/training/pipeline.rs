@@ -668,6 +668,7 @@ mod tests {
         // Create a minimal config pointing to our synthetic dataset
         let mut config = Config::default();
         config.dataset.data_dir = data_dir.to_string_lossy().to_string();
+        config.model.use_pretrained = false; // Do not require gitignored pretrained weights in CI
         config.training.epochs = 2; // Run only 2 epochs for speed
         config.training.batch_size = 4;
         config.training.early_stopping_patience = 1;

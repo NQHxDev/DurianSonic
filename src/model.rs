@@ -1831,8 +1831,12 @@ mod tests {
             &device,
         );
 
-        // Test from_config() constructor
-        let config = ModelConfig::default();
+        // Test from_config() constructor (random init so CI does not depend on gitignored pretrained weights;
+        // verified pretrained loading is covered by test_durian_mobilenetv4_try_from_config_loads_pretrained_weights)
+        let config = ModelConfig {
+            use_pretrained: false,
+            ..ModelConfig::default()
+        };
         let model2 = DurianMobileNetV4::from_config(&config, &device);
 
         // Both should construct successfully
