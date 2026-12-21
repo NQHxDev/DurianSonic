@@ -29,7 +29,7 @@ help:
 	@echo "  make clippy            - Run clippy linter"
 	@echo "  make fmt               - Format code"
 	@echo "  make fmt-check         - Check formatting"
-	@echo "  make arch-audit        - Run training and model architecture audits"
+	@echo "  make arch-audit        - Run training, model, and DSP architecture audits"
 	@echo "  make doc-check         - Verify rustdoc warnings and run doctests"
 	@echo "  make ci                - Run all CI checks locally"
 	@echo ""
@@ -128,6 +128,7 @@ fmt-check:
 arch-audit:
 	python3 scripts/verify_training_modules.py
 	python3 scripts/verify_model_modules.py
+	python3 scripts/verify_dsp_modules.py
 
 .PHONY: doc-check
 doc-check:
