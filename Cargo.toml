@@ -54,6 +54,9 @@ thiserror = "2.0.21"
 rand = "0.10.5"
 rand_chacha = "0.10.0"
 
+# Timestamping
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+
 [dev-dependencies]
 criterion = "0.8.2"
 approx = "0.7.0"

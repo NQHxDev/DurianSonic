@@ -1,12 +1,20 @@
 use super::batch::compute_channel_norm_stats;
 use super::extraction::extract_dataset_tap_samples;
 use super::reports::export_training_reports;
-use super::trainer::train_model_on_splits;
-use super::types::{DataSplits, TrainingOptions, TrainingOutcome};
+use super::run_dir::{
+    format_local_rfc3339, normalize_path_slashes, platform_slug, resolve_warm_start_checkpoint,
+    write_file_atomic, write_latest_run_reference, write_run_initialization_artifacts,
+};
+use super::trainer::train_model_on_splits_internal;
+use super::types::{
+    DataSplits, LatestRunMetricsSummary, LatestRunReference, RunInvocationContext, RunOutputMode,
+    TrainingOptions, TrainingOutcome,
+};
 use crate::dataset::{extract_physical_fruit_tag, PlatformTarget};
 use crate::model::DurianMobileNetV4;
 use anyhow::{Context, Result};
 use burn::tensor::Device;
+use chrono::Local;
 use std::path::{Path, PathBuf};
 
 /// Verify cross-platform transfer has zero data leakage.
@@ -146,6 +154,87 @@ pub fn run_platform_training(
     use crate::dataset::{
         compute_class_weights, load_and_verify_metadata, stratified_group_split_by_fruit,
     };
+
+    // Resolve warm-start checkpoint before creating run directory or writing snapshots (FR-013)
+    let resolved_warm_start = if let Some(ref pre_resolved) = options.resolved_warm_start {
+        Some(pre_resolved.clone())
+    } else if let Some(ref raw_input) = options.warm_start_checkpoint {
+        let resolved = resolve_warm_start_checkpoint(raw_input)?;
+        let checkpoint_msg = format!(
+            "Warm-Start Checkpoint: {}",
+            resolved.checkpoint_path.display()
+        );
+        tracing::info!("{}", checkpoint_msg);
+        println!("{}", checkpoint_msg);
+        if let Some(ref latest_ref) = resolved.resolved_from_latest_ref {
+            let ref_msg = format!("  (resolved from: {})", latest_ref.display());
+            tracing::info!("{}", ref_msg);
+            println!("{}", ref_msg);
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+
+    // Ensure run directory exists before dataset loading and announce destination (FR-004)
+    std::fs::create_dir_all(output_path).with_context(|| {
+        format!(
+            "Failed to create run directory '{}'. Check directory permissions and disk space.",
+            output_path.display()
+        )
+    })?;
+
+    let (run_id, output_mode, started_at) = match &options.resolved_run {
+        Some(resolved) => (
+            resolved.run_id.clone(),
+            resolved.output_mode,
+            resolved.started_at.clone(),
+        ),
+        None => (
+            None,
+            RunOutputMode::CustomOutput,
+            format_local_rfc3339(&Local::now()),
+        ),
+    };
+
+    let mode_label = match output_mode {
+        RunOutputMode::DefaultTimestamped => "default timestamped",
+        RunOutputMode::CustomOutput => "custom output",
+    };
+    tracing::info!("Run Directory: {} ({})", output_path.display(), mode_label);
+    if options.resolved_run.is_none() {
+        println!("Run Directory: {} ({})", output_path.display(), mode_label);
+    }
+
+    // Persist effective config snapshot and launch context before dataset loading (FR-008)
+    let warm_start_input = options
+        .warm_start_checkpoint
+        .as_ref()
+        .or_else(|| resolved_warm_start.as_ref().map(|r| &r.input_path))
+        .map(|p| normalize_path_slashes(p));
+    let resolved_warm_start_checkpoint = resolved_warm_start
+        .as_ref()
+        .map(|r| normalize_path_slashes(&r.checkpoint_path));
+
+    let run_context = RunInvocationContext {
+        schema_version: 1,
+        run_id: run_id.clone(),
+        target_platform: platform_slug(platform).to_string(),
+        started_at: started_at.clone(),
+        output_mode,
+        run_dir: normalize_path_slashes(output_path),
+        source_config_path: options
+            .source_config_path
+            .as_deref()
+            .map(normalize_path_slashes),
+        compute_device: options.compute_device.clone().unwrap_or_default(),
+        warm_start_input,
+        resolved_warm_start_checkpoint,
+        exclude_target_eval_platform: options
+            .exclude_target_eval_platform
+            .map(|p| platform_slug(p).to_string()),
+    };
+    write_run_initialization_artifacts(output_path, config, &run_context)?;
 
     let data_dir = PathBuf::from(&config.dataset.data_dir);
 
@@ -393,32 +482,32 @@ pub fn run_platform_training(
     );
 
     // Initialize model: standard from_config or warm-start transfer
-    let (model, init_mode, pretrained_source) = if let Some(ref checkpoint_path) =
-        options.warm_start_checkpoint
-    {
+    let (model, init_mode, pretrained_source) = if let Some(ref resolved_ws) = resolved_warm_start {
+        let checkpoint_path = &resolved_ws.checkpoint_path;
+        let meta_path = &resolved_ws.metadata_path;
+
         println!(
             "[2.6/3] Cross-platform warm-start: loading backbone from {:?}...",
             checkpoint_path
         );
 
         // Load source checkpoint metadata for anti-leakage verification
-        let meta_path = checkpoint_path.with_extension("meta.json");
         let source_meta: crate::model::ModelBundleMetadata = if meta_path.exists() {
-            let meta_json = std::fs::read_to_string(&meta_path).with_context(|| {
+            let meta_json = std::fs::read_to_string(meta_path).with_context(|| {
                 format!(
-                    "Failed to read source metadata from {}",
+                    "Failed to read source metadata from '{}'. Check file permissions.",
                     meta_path.display()
                 )
             })?;
             serde_json::from_str(&meta_json).with_context(|| {
                 format!(
-                    "Failed to parse source metadata from {}",
+                    "Failed to parse source metadata from '{}'. Re-run source training to regenerate valid metadata.",
                     meta_path.display()
                 )
             })?
         } else {
             anyhow::bail!(
-                "Warm-start checkpoint missing metadata file: {}. Cross-platform transfer requires .meta.json.",
+                "Warm-start checkpoint missing metadata file: '{}'. Cross-platform transfer requires .meta.json.",
                 meta_path.display()
             );
         };
@@ -427,7 +516,7 @@ pub fn run_platform_training(
         verify_cross_platform_anti_leakage(&source_meta, &val_fruit_ids, &test_fruit_ids)
             .with_context(|| {
                 format!(
-                    "Cross-platform anti-leakage gate failed for checkpoint {}",
+                    "Cross-platform anti-leakage gate failed for checkpoint '{}'",
                     checkpoint_path.display()
                 )
             })?;
@@ -442,7 +531,7 @@ pub fn run_platform_training(
             .load_backbone_from_checkpoint(checkpoint_path, device)
             .with_context(|| {
                 format!(
-                    "Failed to load backbone from warm-start checkpoint {}",
+                    "Failed to load backbone from warm-start checkpoint '{}'",
                     checkpoint_path.display()
                 )
             })?;
@@ -455,7 +544,7 @@ pub fn run_platform_training(
         (
             transferred_model,
             "cross_platform_warm_start".to_string(),
-            Some(checkpoint_path.display().to_string()),
+            Some(normalize_path_slashes(checkpoint_path)),
         )
     } else {
         // Standard initialization: strictly load verified ImageNet pretrained weights when enabled
@@ -497,13 +586,13 @@ pub fn run_platform_training(
 
     let model_num_parameters = model.num_params_count();
 
-    // Train the model
+    // Train the model (single-pass report export performed below after metadata enrichment)
     let splits = DataSplits {
         train: &train_samples,
         val: &val_samples,
         test: &test_samples,
     };
-    let mut outcome = train_model_on_splits(
+    let mut outcome = train_model_on_splits_internal(
         model,
         &splits,
         &norm_stats,
@@ -511,6 +600,8 @@ pub fn run_platform_training(
         config,
         output_path,
         device,
+        platform,
+        false,
     )?;
 
     // Enrich outcome with cross-platform transfer metadata
@@ -523,16 +614,22 @@ pub fn run_platform_training(
     outcome.excluded_fruit_ids = excluded_fruit_ids;
     outcome.split_seed = config.dataset.split_seed;
 
-    // Export enriched training reports
+    // Export enriched training reports strictly (FR-010, FR-011)
     outcome.report_files = export_training_reports(
         &outcome,
         config,
         (train_samples.len(), val_samples.len(), test_samples.len()),
         output_path,
     )
-    .unwrap_or_default();
+    .with_context(|| {
+        format!(
+            "Failed to export training reports into '{}'. Check directory permissions and disk space; saved checkpoint preserved at '{}'.",
+            output_path.display(),
+            outcome.artifact_path.display()
+        )
+    })?;
 
-    // Save ModelBundleMetadata as .meta.json for cross-platform transfer and Phase 4 handoff
+    // Save ModelBundleMetadata atomically as .meta.json (FR-010)
     let meta_path = outcome.artifact_path.with_extension("meta.json");
     let metadata = crate::model::ModelBundleMetadata {
         schema_version: 2,
@@ -560,11 +657,89 @@ pub fn run_platform_training(
     };
 
     let meta_json = serde_json::to_string_pretty(&metadata)
-        .with_context(|| "Failed to serialize ModelBundleMetadata")?;
-    std::fs::write(&meta_path, meta_json)
-        .with_context(|| format!("Failed to write metadata to {}", meta_path.display()))?;
+        .context("Failed to serialize ModelBundleMetadata")?;
+    write_file_atomic(&meta_path, meta_json.as_bytes()).with_context(|| {
+        format!(
+            "Failed to persist model metadata '{}'. Check directory permissions and disk space; saved checkpoint preserved at '{}'.",
+            meta_path.display(),
+            outcome.artifact_path.display()
+        )
+    })?;
 
     tracing::info!("Saved model bundle metadata: {}", meta_path.display());
+
+    // Atomically update latest_run.json strictly on completed default timestamped runs (FR-009)
+    if let Some(ref resolved) = options.resolved_run {
+        if resolved.output_mode == RunOutputMode::DefaultTimestamped {
+            if let (Some(ref completed_run_id), Some(ref artifact_root)) =
+                (&resolved.run_id, &resolved.artifact_root)
+            {
+                let checkpoint_name = outcome
+                    .artifact_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Invalid checkpoint filename in '{}'.",
+                            outcome.artifact_path.display()
+                        )
+                    })?;
+                let meta_name =
+                    meta_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Invalid metadata filename in '{}'.",
+                                meta_path.display()
+                            )
+                        })?;
+
+                let reference = LatestRunReference {
+                    schema_version: 1,
+                    platform: platform_slug(platform).to_string(),
+                    run_id: completed_run_id.clone(),
+                    started_at: resolved.started_at.clone(),
+                    completed_at: format_local_rfc3339(&Local::now()),
+                    best_epoch: outcome.best_epoch,
+                    epochs_run: outcome.epochs_run,
+                    checkpoint_rel_path: format!("{}/{}", completed_run_id, checkpoint_name),
+                    metadata_rel_path: format!("{}/{}", completed_run_id, meta_name),
+                    config_snapshot_rel_path: format!("{}/config_snapshot.toml", completed_run_id),
+                    run_context_rel_path: format!("{}/run_context.json", completed_run_id),
+                    metrics: LatestRunMetricsSummary {
+                        val_recording_macro_f1: outcome.val_evaluation.recording_level.macro_f1,
+                        val_recording_balanced_accuracy: outcome
+                            .val_evaluation
+                            .recording_level
+                            .balanced_accuracy,
+                        val_recording_overall_accuracy: outcome
+                            .val_evaluation
+                            .recording_level
+                            .overall_accuracy,
+                        test_recording_macro_f1: outcome.test_evaluation.recording_level.macro_f1,
+                        test_recording_balanced_accuracy: outcome
+                            .test_evaluation
+                            .recording_level
+                            .balanced_accuracy,
+                        test_recording_overall_accuracy: outcome
+                            .test_evaluation
+                            .recording_level
+                            .overall_accuracy,
+                        test_recording_critical_fp_ripe_rate: outcome
+                            .test_evaluation
+                            .recording_level
+                            .critical_fp_ripe_rate,
+                        test_tap_macro_f1: outcome.test_evaluation.tap_level.macro_f1,
+                        artifact_size_bytes: outcome.artifact_size_bytes,
+                    },
+                };
+
+                let latest_path = write_latest_run_reference(artifact_root, &reference)?;
+                tracing::info!("Updated latest run reference: {}", latest_path.display());
+            }
+        }
+    }
 
     Ok(outcome)
 }
@@ -768,5 +943,536 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("3 fruit_id(s)"), "Unexpected error: {}", msg);
         assert!(msg.contains("10") && msg.contains("11") && msg.contains("20"));
+    }
+
+    fn create_synthetic_platform_dataset(
+        data_dir: &Path,
+        platform: PlatformTarget,
+        fruit_id_offset: u32,
+    ) {
+        use std::fs;
+        use std::io::Write;
+
+        let audio_dir = platform.audio_subdir(data_dir);
+        let csv_path = platform.metadata_csv_path(data_dir);
+        fs::create_dir_all(&audio_dir).expect("Failed to create audio dir");
+
+        let mut csv_file = fs::File::create(&csv_path).expect("Failed to create metadata CSV");
+        writeln!(
+            csv_file,
+            "sample_num,fruit_id,ripeness,filename,original_filename,file_size_bytes,file_date"
+        )
+        .unwrap();
+
+        for idx in 1..=9u32 {
+            let fruit_id = fruit_id_offset + idx;
+            let ripeness = match idx {
+                1..=3 => "Unripe",
+                4..=6 => "Ripe",
+                _ => "Overripe",
+            };
+            let filename = format!("audio_{:03}.wav", fruit_id);
+            writeln!(
+                csv_file,
+                "{},{},{},{},{},{},2026-12-26",
+                idx, fruit_id, ripeness, filename, filename, 44144
+            )
+            .unwrap();
+
+            let audio_path = audio_dir.join(&filename);
+            let mut wav_data = Vec::with_capacity(44144);
+            wav_data.extend_from_slice(b"RIFF");
+            wav_data.extend_from_slice(&(36u32 + 22050 * 2).to_le_bytes());
+            wav_data.extend_from_slice(b"WAVE");
+            wav_data.extend_from_slice(b"fmt ");
+            wav_data.extend_from_slice(&16u32.to_le_bytes());
+            wav_data.extend_from_slice(&1u16.to_le_bytes());
+            wav_data.extend_from_slice(&1u16.to_le_bytes());
+            wav_data.extend_from_slice(&22050u32.to_le_bytes());
+            wav_data.extend_from_slice(&44100u32.to_le_bytes());
+            wav_data.extend_from_slice(&2u16.to_le_bytes());
+            wav_data.extend_from_slice(&16u16.to_le_bytes());
+            wav_data.extend_from_slice(b"data");
+            wav_data.extend_from_slice(&(22050u32 * 2).to_le_bytes());
+
+            let frequency = 380.0 + (fruit_id as f32 * 7.0);
+            for i in 0..22050 {
+                let t = i as f32 / 22050.0;
+                let sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * 0.15;
+                wav_data.extend_from_slice(&((sample * 32767.0) as i16).to_le_bytes());
+            }
+            fs::write(&audio_path, wav_data).expect("Failed to write synthetic WAV");
+        }
+    }
+
+    fn make_fast_test_config(data_dir: &Path) -> crate::config::Config {
+        let mut config = crate::config::Config::default();
+        config.dataset.data_dir = data_dir.to_string_lossy().to_string();
+        config.model.use_pretrained = false;
+        config.training.epochs = 2;
+        config.training.stage1_epochs = 0;
+        config.training.batch_size = 4;
+        config.training.early_stopping_patience = 2;
+        config
+    }
+
+    fn assert_all_11_run_artifacts_exist(run_dir: &Path, best_epoch: usize) {
+        let expected_files = [
+            "config_snapshot.toml".to_string(),
+            "run_context.json".to_string(),
+            format!("model_epoch_{}.mpk", best_epoch),
+            format!("model_epoch_{}.meta.json", best_epoch),
+            "confusion_matrix.csv".to_string(),
+            "confusion_matrix.png".to_string(),
+            "confusion_matrix.svg".to_string(),
+            "evaluation_report.md".to_string(),
+            "metrics.json".to_string(),
+            "test_predictions.csv".to_string(),
+            "training_history.csv".to_string(),
+        ];
+
+        for name in &expected_files {
+            assert!(
+                run_dir.join(name).is_file(),
+                "Expected artifact '{}' in '{}'",
+                name,
+                run_dir.display()
+            );
+        }
+
+        let mpk_count = std::fs::read_dir(run_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("mpk"))
+            .count();
+        assert_eq!(mpk_count, 1, "Run directory must retain single best .mpk");
+    }
+
+    #[test]
+    fn test_consecutive_default_runs_isolate_11_artifacts_preserve_legacy_and_update_latest() {
+        use super::super::run_dir::{prepare_training_run_dir_under, read_latest_run_reference};
+        use std::fs;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        let artifact_root = temp_dir.path().join("durian_android");
+        fs::create_dir_all(&artifact_root).unwrap();
+        create_synthetic_platform_dataset(&data_dir, PlatformTarget::Android, 0);
+
+        // Pre-existing legacy root-level files must remain untouched
+        let legacy_mpk = artifact_root.join("model_epoch_14.mpk");
+        let legacy_report = artifact_root.join("metrics.json");
+        fs::write(&legacy_mpk, b"legacy android checkpoint bytes").unwrap();
+        fs::write(&legacy_report, br#"{"legacy": true}"#).unwrap();
+
+        let config = make_fast_test_config(&data_dir);
+
+        // Run 1
+        let resolved1 = prepare_training_run_dir_under(&artifact_root, None).unwrap();
+        let options1 = TrainingOptions {
+            source_config_path: Some(PathBuf::from("configs/default.toml")),
+            compute_device: Some("cpu (forced)".to_string()),
+            resolved_run: Some(resolved1.clone()),
+            ..TrainingOptions::default()
+        };
+        let outcome1 = run_platform_training(
+            &config,
+            PlatformTarget::Android,
+            &resolved1.run_dir,
+            &device,
+            &options1,
+        )
+        .expect("Run 1 must succeed");
+
+        assert_all_11_run_artifacts_exist(&resolved1.run_dir, outcome1.best_epoch);
+        let latest1 = read_latest_run_reference(&artifact_root.join("latest_run.json")).unwrap();
+        assert_eq!(Some(latest1.run_id.clone()), resolved1.run_id);
+        assert_eq!(latest1.platform, "android");
+        assert_eq!(latest1.best_epoch, outcome1.best_epoch);
+
+        let run1_ctx_bytes = fs::read(resolved1.run_dir.join("run_context.json")).unwrap();
+        let run1_ckpt_bytes = fs::read(&outcome1.artifact_path).unwrap();
+
+        // Run 2 immediately after (same or next second)
+        let resolved2 = prepare_training_run_dir_under(&artifact_root, None).unwrap();
+        assert_ne!(resolved1.run_dir, resolved2.run_dir);
+        let options2 = TrainingOptions {
+            source_config_path: Some(PathBuf::from("configs/default.toml")),
+            compute_device: Some("cpu (forced)".to_string()),
+            resolved_run: Some(resolved2.clone()),
+            ..TrainingOptions::default()
+        };
+        let outcome2 = run_platform_training(
+            &config,
+            PlatformTarget::Android,
+            &resolved2.run_dir,
+            &device,
+            &options2,
+        )
+        .expect("Run 2 must succeed");
+
+        assert_all_11_run_artifacts_exist(&resolved2.run_dir, outcome2.best_epoch);
+        assert_eq!(
+            fs::read(resolved1.run_dir.join("run_context.json")).unwrap(),
+            run1_ctx_bytes,
+            "Run 1 context must not be overwritten by Run 2"
+        );
+        assert_eq!(
+            fs::read(&outcome1.artifact_path).unwrap(),
+            run1_ckpt_bytes,
+            "Run 1 checkpoint must not be overwritten by Run 2"
+        );
+
+        let latest2 = read_latest_run_reference(&artifact_root.join("latest_run.json")).unwrap();
+        assert_eq!(Some(latest2.run_id.clone()), resolved2.run_id);
+        assert_eq!(latest2.best_epoch, outcome2.best_epoch);
+
+        // Pre-existing legacy root files must remain byte-for-byte unchanged
+        assert_eq!(
+            fs::read(&legacy_mpk).unwrap(),
+            b"legacy android checkpoint bytes"
+        );
+        assert_eq!(fs::read(&legacy_report).unwrap(), br#"{"legacy": true}"#);
+    }
+
+    #[test]
+    fn test_custom_output_inside_root_preserves_foreign_mpk_skips_latest_and_keeps_platform_id() {
+        use super::super::run_dir::prepare_training_run_dir_under;
+        use std::fs;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        let artifact_root = temp_dir.path().join("root_bucket");
+        // Custom folder inside artifact_root without "android" or "iphone" in its name
+        let custom_dir = artifact_root.join("manual_exp_xyz");
+        fs::create_dir_all(&custom_dir).unwrap();
+        create_synthetic_platform_dataset(&data_dir, PlatformTarget::Android, 0);
+
+        // Pre-existing foreign checkpoint & sentinel latest_run.json in root
+        let foreign_mpk = custom_dir.join("model_epoch_99.mpk");
+        fs::write(&foreign_mpk, b"foreign checkpoint payload").unwrap();
+        let sentinel_latest = artifact_root.join("latest_run.json");
+        fs::write(&sentinel_latest, b"{\"sentinel\": true}").unwrap();
+
+        let config = make_fast_test_config(&data_dir);
+        let resolved_custom =
+            prepare_training_run_dir_under(&artifact_root, Some(&custom_dir)).unwrap();
+        let options = TrainingOptions {
+            compute_device: Some("cpu (forced)".to_string()),
+            resolved_run: Some(resolved_custom),
+            ..TrainingOptions::default()
+        };
+
+        let outcome = run_platform_training(
+            &config,
+            PlatformTarget::Android,
+            &custom_dir,
+            &device,
+            &options,
+        )
+        .expect("Custom output training must succeed");
+
+        assert_eq!(outcome.artifact_path.parent(), Some(custom_dir.as_path()));
+        assert_eq!(
+            fs::read(&foreign_mpk).unwrap(),
+            b"foreign checkpoint payload",
+            "Foreign checkpoint must be preserved"
+        );
+        assert_eq!(
+            fs::read(&sentinel_latest).unwrap(),
+            b"{\"sentinel\": true}",
+            "Custom output run must NEVER create or modify latest_run.json"
+        );
+
+        // Verify path-independent Android identity across every platform-bearing output file
+        let cm_csv = fs::read_to_string(custom_dir.join("confusion_matrix.csv")).unwrap();
+        assert!(cm_csv.contains("Android (WAV PCM)"));
+
+        let metrics_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(custom_dir.join("metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(metrics_json["platform"], "Android (WAV PCM)");
+        assert!(metrics_json["artifact_path"]
+            .as_str()
+            .unwrap()
+            .contains("model_epoch_"));
+
+        let report_md = fs::read_to_string(custom_dir.join("evaluation_report.md")).unwrap();
+        assert!(report_md.contains("Android (WAV PCM)"));
+        assert!(report_md.contains("confusion_matrix.png"));
+
+        let cm_svg = fs::read_to_string(custom_dir.join("confusion_matrix.svg")).unwrap();
+        assert!(cm_svg.contains("Android (WAV PCM)"));
+
+        let cm_png = fs::read(custom_dir.join("confusion_matrix.png")).unwrap();
+        assert!(cm_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let meta_path = outcome.artifact_path.with_extension("meta.json");
+        let meta_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta_json["trained_platform"], "Android");
+
+        let run_ctx: RunInvocationContext =
+            serde_json::from_str(&fs::read_to_string(custom_dir.join("run_context.json")).unwrap())
+                .unwrap();
+        assert_eq!(run_ctx.target_platform, "android");
+        assert_eq!(run_ctx.output_mode, RunOutputMode::CustomOutput);
+        assert!(run_ctx.run_id.is_none());
+    }
+
+    #[test]
+    fn test_pre_training_snapshots_on_dataset_failure_and_programmatic_defaults() {
+        use super::super::run_dir::prepare_training_run_dir_under;
+        use crate::config::Config;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().unwrap();
+        let missing_data_dir = temp_dir.path().join("missing_data");
+        let artifact_root = temp_dir.path().join("durian_android");
+        let config = make_fast_test_config(&missing_data_dir);
+
+        // Default run that fails during dataset load must still have written snapshots and NOT latest_run.json
+        let resolved = prepare_training_run_dir_under(&artifact_root, None).unwrap();
+        let options = TrainingOptions {
+            resolved_run: Some(resolved.clone()),
+            ..TrainingOptions::default()
+        };
+        let err = run_platform_training(
+            &config,
+            PlatformTarget::Android,
+            &resolved.run_dir,
+            &device,
+            &options,
+        );
+        assert!(err.is_err(), "Missing dataset must fail training");
+
+        let snapshot_path = resolved.run_dir.join("config_snapshot.toml");
+        let context_path = resolved.run_dir.join("run_context.json");
+        assert!(snapshot_path.is_file());
+        assert!(context_path.is_file());
+        assert!(!artifact_root.join("latest_run.json").exists());
+
+        let reloaded = Config::from_file(&snapshot_path).unwrap();
+        assert_eq!(reloaded, config);
+
+        let ctx: RunInvocationContext =
+            serde_json::from_str(&std::fs::read_to_string(&context_path).unwrap()).unwrap();
+        assert_eq!(ctx.compute_device, "unspecified");
+        assert!(ctx.source_config_path.is_none());
+
+        // Direct programmatic call with TrainingOptions::default() (resolved_run == None)
+        let direct_dir = temp_dir.path().join("direct_programmatic_run");
+        let err_direct = run_platform_training(
+            &config,
+            PlatformTarget::Iphone,
+            &direct_dir,
+            &device,
+            &TrainingOptions::default(),
+        );
+        assert!(err_direct.is_err());
+        assert!(direct_dir.join("config_snapshot.toml").is_file());
+        let direct_ctx: RunInvocationContext = serde_json::from_str(
+            &std::fs::read_to_string(direct_dir.join("run_context.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(direct_ctx.output_mode, RunOutputMode::CustomOutput);
+        assert!(direct_ctx.run_id.is_none());
+        assert_eq!(direct_ctx.compute_device, "unspecified");
+        assert!(direct_ctx.source_config_path.is_none());
+    }
+
+    #[test]
+    fn test_report_failure_propagates_strictly_preserves_mpk_and_keeps_prior_latest_run() {
+        use super::super::run_dir::prepare_training_run_dir_under;
+        use std::fs;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        let artifact_root = temp_dir.path().join("durian_android");
+        create_synthetic_platform_dataset(&data_dir, PlatformTarget::Android, 0);
+        let config = make_fast_test_config(&data_dir);
+
+        // Run 1 succeeds and establishes latest_run.json
+        let resolved1 = prepare_training_run_dir_under(&artifact_root, None).unwrap();
+        let options1 = TrainingOptions {
+            resolved_run: Some(resolved1.clone()),
+            ..TrainingOptions::default()
+        };
+        run_platform_training(
+            &config,
+            PlatformTarget::Android,
+            &resolved1.run_dir,
+            &device,
+            &options1,
+        )
+        .expect("Run 1 must succeed");
+        let latest_path = artifact_root.join("latest_run.json");
+        let run1_latest_bytes = fs::read(&latest_path).unwrap();
+
+        // Run 2 fails during SVG report export (directory blocking confusion_matrix.svg)
+        let resolved2 = prepare_training_run_dir_under(&artifact_root, None).unwrap();
+        fs::create_dir(resolved2.run_dir.join("confusion_matrix.svg")).unwrap();
+        let options2 = TrainingOptions {
+            resolved_run: Some(resolved2.clone()),
+            ..TrainingOptions::default()
+        };
+        let err = run_platform_training(
+            &config,
+            PlatformTarget::Android,
+            &resolved2.run_dir,
+            &device,
+            &options2,
+        )
+        .expect_err("Report export failure must propagate strictly, never be swallowed");
+        assert!(
+            err.to_string()
+                .contains("Failed to export training reports"),
+            "Unexpected error: {}",
+            err
+        );
+
+        // Best .mpk inside Run 2 must be preserved, zero .tmp leftovers, latest_run.json unchanged
+        let run2_mpks: Vec<_> = fs::read_dir(&resolved2.run_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("mpk"))
+            .collect();
+        assert_eq!(run2_mpks.len(), 1, "Saved best .mpk must be preserved");
+        assert_eq!(
+            fs::read(&latest_path).unwrap(),
+            run1_latest_bytes,
+            "Prior latest_run.json must remain byte-for-byte unchanged on Run 2 failure"
+        );
+    }
+
+    #[test]
+    fn test_cross_platform_warm_start_programmatic_preresolved_and_anti_leakage() {
+        use super::super::run_dir::prepare_training_run_dir_under;
+        use std::fs;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        let android_root = temp_dir.path().join("durian_android");
+        let iphone_root = temp_dir.path().join("durian_iphone");
+
+        // Disjoint fruit_ids: Android 1..=9, iPhone 101..=109
+        create_synthetic_platform_dataset(&data_dir, PlatformTarget::Android, 0);
+        create_synthetic_platform_dataset(&data_dir, PlatformTarget::Iphone, 100);
+        let config = make_fast_test_config(&data_dir);
+
+        // 1. Complete source Android default run
+        let android_run = prepare_training_run_dir_under(&android_root, None).unwrap();
+        let android_opts = TrainingOptions {
+            resolved_run: Some(android_run.clone()),
+            ..TrainingOptions::default()
+        };
+        let android_outcome = run_platform_training(
+            &config,
+            PlatformTarget::Android,
+            &android_run.run_dir,
+            &device,
+            &android_opts,
+        )
+        .expect("Source Android run must succeed");
+
+        // 2. Programmatic warm-start from Android platform root (resolved_warm_start: None)
+        let iphone_run1 = prepare_training_run_dir_under(&iphone_root, None).unwrap();
+        let iphone_opts1 = TrainingOptions {
+            warm_start_checkpoint: Some(android_root.clone()),
+            resolved_run: Some(iphone_run1.clone()),
+            resolved_warm_start: None,
+            ..TrainingOptions::default()
+        };
+        let iphone_outcome1 = run_platform_training(
+            &config,
+            PlatformTarget::Iphone,
+            &iphone_run1.run_dir,
+            &device,
+            &iphone_opts1,
+        )
+        .expect("Programmatic warm-start from platform root must succeed");
+        assert_eq!(iphone_outcome1.init_mode, "cross_platform_warm_start");
+
+        let ctx1: RunInvocationContext = serde_json::from_str(
+            &fs::read_to_string(iphone_run1.run_dir.join("run_context.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ctx1.warm_start_input.as_deref(),
+            Some(normalize_path_slashes(&android_root).as_str())
+        );
+        assert_eq!(
+            ctx1.resolved_warm_start_checkpoint.as_deref(),
+            Some(normalize_path_slashes(&android_outcome.artifact_path).as_str())
+        );
+
+        // 3. Pre-resolved warm-start from latest_run.json (CLI pattern)
+        let latest_ref_path = android_root.join("latest_run.json");
+        let pre_resolved = resolve_warm_start_checkpoint(&latest_ref_path).unwrap();
+        let iphone_run2 = prepare_training_run_dir_under(&iphone_root, None).unwrap();
+        let iphone_opts2 = TrainingOptions {
+            warm_start_checkpoint: Some(latest_ref_path.clone()),
+            resolved_run: Some(iphone_run2.clone()),
+            resolved_warm_start: Some(pre_resolved),
+            ..TrainingOptions::default()
+        };
+        let iphone_outcome2 = run_platform_training(
+            &config,
+            PlatformTarget::Iphone,
+            &iphone_run2.run_dir,
+            &device,
+            &iphone_opts2,
+        )
+        .expect("Pre-resolved warm-start from latest_run.json must succeed");
+        assert_eq!(iphone_outcome2.init_mode, "cross_platform_warm_start");
+
+        let ctx2: RunInvocationContext = serde_json::from_str(
+            &fs::read_to_string(iphone_run2.run_dir.join("run_context.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ctx2.warm_start_input.as_deref(),
+            Some(normalize_path_slashes(&latest_ref_path).as_str())
+        );
+        assert_eq!(
+            ctx2.resolved_warm_start_checkpoint.as_deref(),
+            Some(normalize_path_slashes(&android_outcome.artifact_path).as_str())
+        );
+
+        // 4. Anti-leakage rejection when target iPhone dataset overlaps Android train_fruit_ids
+        let leaky_data_dir = temp_dir.path().join("leaky_data");
+        create_synthetic_platform_dataset(&leaky_data_dir, PlatformTarget::Iphone, 0);
+        // Pick a split_seed that places one of Android's train_fruit_ids into iPhone's val/test
+        let mut leaky_config = make_fast_test_config(&leaky_data_dir);
+        leaky_config.dataset.split_seed = 999;
+        let iphone_run3 = prepare_training_run_dir_under(&iphone_root, None).unwrap();
+        let iphone_opts3 = TrainingOptions {
+            warm_start_checkpoint: Some(android_root.clone()),
+            resolved_run: Some(iphone_run3.clone()),
+            ..TrainingOptions::default()
+        };
+        let err = run_platform_training(
+            &leaky_config,
+            PlatformTarget::Iphone,
+            &iphone_run3.run_dir,
+            &device,
+            &iphone_opts3,
+        )
+        .expect_err("Overlapping fruit_ids must fail cross-platform anti-leakage gate");
+        assert!(
+            err.to_string()
+                .contains("Cross-platform anti-leakage gate failed"),
+            "Unexpected error: {}",
+            err
+        );
     }
 }

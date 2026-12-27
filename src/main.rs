@@ -5,8 +5,12 @@ use durian_sonic::dataset::{
     compute_class_weights, extract_physical_fruit_tag, load_and_verify_metadata,
     stratified_group_split_by_fruit, PlatformTarget,
 };
+use durian_sonic::training::{
+    prepare_training_run_dir, prepare_training_run_dir_under, resolve_warm_start_checkpoint,
+    run_platform_training, ResolvedRunDir, ResolvedWarmStart, RunOutputMode, TrainingOptions,
+};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "durian-sonic")]
@@ -43,7 +47,7 @@ enum Commands {
         #[arg(long)]
         data_dir: Option<PathBuf>,
 
-        /// Output path stem for .mpk checkpoint (default: artifacts/durian_{platform})
+        /// Output directory path. Default: artifacts/durian_{platform}/{YYYY-MM-DD_HH-MM-SS} (timestamped, updates latest_run.json). Explicit path: writes directly without timestamp subfolder, preserves foreign files, skips latest_run.json update
         #[arg(long)]
         output: Option<PathBuf>,
 
@@ -51,7 +55,7 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         device: String,
 
-        /// Path to source checkpoint for warm-start transfer (e.g., artifacts/durian_android.mpk)
+        /// Path to source checkpoint for warm-start transfer. Accepts: (1) platform artifact root directory (e.g., artifacts/durian_android), (2) latest_run.json file, or (3) direct .mpk checkpoint file or stem
         #[arg(long)]
         warm_start: Option<PathBuf>,
 
@@ -310,6 +314,131 @@ fn verify_dataset_command(data_dir_override: Option<PathBuf>, config_path: PathB
     Ok(())
 }
 
+fn parse_platform_arg(flag_name: &str, value: &str) -> Result<PlatformTarget> {
+    match value.to_lowercase().as_str() {
+        "iphone" => Ok(PlatformTarget::Iphone),
+        "android" => Ok(PlatformTarget::Android),
+        _ => anyhow::bail!(
+            "Invalid {} platform '{}'. Must be 'iphone' or 'android'.",
+            flag_name,
+            value
+        ),
+    }
+}
+
+fn format_run_directory_banner(run_dir: &Path, mode: RunOutputMode) -> String {
+    let mode_label = match mode {
+        RunOutputMode::DefaultTimestamped => "default timestamped",
+        RunOutputMode::CustomOutput => "custom output",
+    };
+    format!("Run Directory: {} ({})", run_dir.display(), mode_label)
+}
+
+fn select_compute_device(device_str: &str) -> Result<(burn::tensor::Device, &'static str, String)> {
+    match device_str.to_lowercase().as_str() {
+        "cpu" => Ok((
+            burn::tensor::Device::flex().autodiff(),
+            "cpu (forced)",
+            "Device: CPU (forced)".to_string(),
+        )),
+        "gpu" => match burn::tensor::Device::wgpu_options().init() {
+            Ok(gpu_device) => Ok((
+                gpu_device.autodiff(),
+                "gpu (forced)",
+                "Device: GPU (forced) - initialized successfully".to_string(),
+            )),
+            Err(e) => anyhow::bail!(
+                "Failed to initialize GPU device: {:?}. GPU was forced but not available; use --device cpu or --device auto instead.",
+                e
+            ),
+        },
+        "auto" => {
+            let is_ci = std::env::var("CI").is_ok() || std::env::var("GITHUB_ACTIONS").is_ok();
+            if is_ci {
+                Ok((
+                    burn::tensor::Device::flex().autodiff(),
+                    "cpu (ci)",
+                    "Device: CPU (CI environment detected, skipping GPU probe)".to_string(),
+                ))
+            } else {
+                match burn::tensor::Device::wgpu_options().init() {
+                    Ok(gpu_device) => Ok((
+                        gpu_device.autodiff(),
+                        "gpu (auto)",
+                        "Device: GPU (auto-detected Metal/Vulkan/DX12)".to_string(),
+                    )),
+                    Err(_) => Ok((
+                        burn::tensor::Device::flex().autodiff(),
+                        "cpu (auto-fallback)",
+                        "Device: CPU (auto-fallback, no GPU available)".to_string(),
+                    )),
+                }
+            }
+        }
+        _ => anyhow::bail!(
+            "Invalid --device '{}'. Must be 'auto', 'gpu', or 'cpu'.",
+            device_str
+        ),
+    }
+}
+
+struct ValidatedTrainSetup {
+    platform: PlatformTarget,
+    exclude_target_eval_platform: Option<PlatformTarget>,
+    resolved_warm_start: Option<ResolvedWarmStart>,
+    device: burn::tensor::Device,
+    compute_device_label: &'static str,
+    device_announcement: String,
+    resolved_run: ResolvedRunDir,
+}
+
+fn validate_and_prepare_train_setup(
+    platform_str: &str,
+    exclude_target_eval: Option<&str>,
+    warm_start: Option<&Path>,
+    device_str: &str,
+    artifact_root_override: Option<&Path>,
+    output_override: Option<&Path>,
+) -> Result<ValidatedTrainSetup> {
+    // Validate all flags, warm-start, and compute device BEFORE creating run directories (FR-004, FR-013)
+    let platform = parse_platform_arg("--platform", platform_str)?;
+    let exclude_target_eval_platform = match exclude_target_eval {
+        Some(target_str) => Some(parse_platform_arg("--exclude-target-eval", target_str)?),
+        None => None,
+    };
+
+    let resolved_warm_start = match warm_start {
+        Some(warm_start_path) => {
+            tracing::info!(
+                "Resolving warm-start checkpoint: {}",
+                warm_start_path.display()
+            );
+            Some(
+                resolve_warm_start_checkpoint(warm_start_path)
+                    .context("Failed to resolve warm-start checkpoint")?,
+            )
+        }
+        None => None,
+    };
+
+    let (device, compute_device_label, device_announcement) = select_compute_device(device_str)?;
+
+    let resolved_run = match artifact_root_override {
+        Some(root) => prepare_training_run_dir_under(root, output_override)?,
+        None => prepare_training_run_dir(platform, output_override)?,
+    };
+
+    Ok(ValidatedTrainSetup {
+        platform,
+        exclude_target_eval_platform,
+        resolved_warm_start,
+        device,
+        compute_device_label,
+        device_announcement,
+        resolved_run,
+    })
+}
+
 fn train_command(
     platform_str: String,
     config_path: PathBuf,
@@ -319,8 +448,6 @@ fn train_command(
     warm_start: Option<PathBuf>,
     exclude_target_eval: Option<String>,
 ) -> Result<()> {
-    use durian_sonic::training::{run_platform_training, TrainingOptions};
-
     // Load configuration
     if !config_path.exists() {
         eprintln!(
@@ -350,119 +477,72 @@ fn train_command(
             .to_string();
     }
 
-    // Parse platform (case-insensitive)
-    let platform = match platform_str.to_lowercase().as_str() {
-        "iphone" => PlatformTarget::Iphone,
-        "android" => PlatformTarget::Android,
-        _ => {
-            eprintln!(
-                "Error: Invalid platform '{}'. Must be 'iphone' or 'android'.",
-                platform_str
-            );
+    // Validate flags, warm-start, and compute device BEFORE creating run directory
+    let setup = match validate_and_prepare_train_setup(
+        &platform_str,
+        exclude_target_eval.as_deref(),
+        warm_start.as_deref(),
+        &device_str,
+        None,
+        output_override.as_deref(),
+    ) {
+        Ok(setup) => setup,
+        Err(e) => {
+            eprintln!("Error: {:#}", e);
             std::process::exit(1);
         }
     };
 
-    // Determine output path
-    let output_path = output_override.unwrap_or_else(|| {
-        PathBuf::from(format!(
-            "artifacts/durian_{}",
-            match platform {
-                PlatformTarget::Iphone => "iphone",
-                PlatformTarget::Android => "android",
-            }
-        ))
-    });
+    let platform = setup.platform;
+    let output_path = setup.resolved_run.run_dir.clone();
+    let platform_label = match platform {
+        PlatformTarget::Iphone => "iPhone",
+        PlatformTarget::Android => "Android",
+    };
+    let platform_msg = format!("Platform: {}", platform_label);
+    let config_msg = format!("Configuration: {}", config_path.display());
+    let run_dir_msg = format_run_directory_banner(&output_path, setup.resolved_run.output_mode);
 
     println!("DurianSonic Model Training");
     println!("------------------------------------------\n");
-    println!(
-        "Platform: {}",
-        match platform {
-            PlatformTarget::Iphone => "iPhone",
-            PlatformTarget::Android => "Android",
-        }
-    );
-    println!("Configuration: {}", config_path.display());
-    println!("Output: {}.mpk\n", output_path.display());
+    tracing::info!("{}", platform_msg);
+    println!("{}", platform_msg);
+    tracing::info!("{}", config_msg);
+    println!("{}", config_msg);
+    tracing::info!("{}", run_dir_msg);
+    println!("{}", run_dir_msg);
+    tracing::info!("{}", setup.device_announcement);
+    println!("{}", setup.device_announcement);
 
-    // Device selection logic
-    let device = match device_str.to_lowercase().as_str() {
-        "cpu" => {
-            tracing::info!("Device: CPU (forced)");
-            println!("Device: CPU (forced)\n");
-            burn::tensor::Device::flex().autodiff()
+    if let Some(ref resolved) = setup.resolved_warm_start {
+        let checkpoint_msg = format!(
+            "Warm-Start Checkpoint: {}",
+            resolved.checkpoint_path.display()
+        );
+        tracing::info!("{}", checkpoint_msg);
+        println!("{}", checkpoint_msg);
+        if let Some(ref latest_ref) = resolved.resolved_from_latest_ref {
+            let ref_msg = format!("  (resolved from: {})", latest_ref.display());
+            tracing::info!("{}", ref_msg);
+            println!("{}", ref_msg);
         }
-        "gpu" => {
-            tracing::info!("Device: GPU (forced)");
-            println!("Device: GPU (forced)");
-            match burn::tensor::Device::wgpu_options().init() {
-                Ok(gpu_device) => {
-                    tracing::info!("GPU device initialized successfully");
-                    println!("GPU device initialized successfully\n");
-                    gpu_device.autodiff()
-                }
-                Err(e) => {
-                    eprintln!("Error: Failed to initialize GPU device: {:?}", e);
-                    eprintln!("GPU was forced but not available. Use --device cpu or --device auto instead.");
-                    std::process::exit(1);
-                }
-            }
-        }
-        _ => {
-            // Check for headless CI environment
-            let is_ci = std::env::var("CI").is_ok() || std::env::var("GITHUB_ACTIONS").is_ok();
-
-            if is_ci {
-                tracing::info!("Device: CPU (CI environment detected, skipping GPU probe)");
-                println!("Device: CPU (CI environment detected, skipping GPU probe)\n");
-                burn::tensor::Device::flex().autodiff()
-            } else {
-                // Try GPU first, fallback to CPU
-                tracing::info!("Device: Auto-detecting...");
-                println!("Device: Auto-detecting...");
-                match burn::tensor::Device::wgpu_options().init() {
-                    Ok(gpu_device) => {
-                        tracing::info!("GPU device detected and initialized (Metal/Vulkan/DX12)");
-                        println!("GPU device detected and initialized (Metal/Vulkan/DX12)\n");
-                        gpu_device.autodiff()
-                    }
-                    Err(_) => {
-                        tracing::info!("No GPU available, falling back to CPU");
-                        println!("No GPU available, falling back to CPU\n");
-                        burn::tensor::Device::flex().autodiff()
-                    }
-                }
-            }
-        }
-    };
-
-    // Parse optional exclude_target_eval platform
-    let exclude_target_eval_platform = match exclude_target_eval {
-        Some(ref target_str) => match target_str.to_lowercase().as_str() {
-            "iphone" => Some(PlatformTarget::Iphone),
-            "android" => Some(PlatformTarget::Android),
-            _ => {
-                eprintln!(
-                    "Error: Invalid --exclude-target-eval platform '{}'. Must be 'iphone' or 'android'.",
-                    target_str
-                );
-                std::process::exit(1);
-            }
-        },
-        None => None,
-    };
+    }
+    println!();
 
     let options = TrainingOptions {
-        warm_start_checkpoint: warm_start,
-        exclude_target_eval_platform,
+        warm_start_checkpoint: warm_start.clone(),
+        exclude_target_eval_platform: setup.exclude_target_eval_platform,
+        source_config_path: Some(config_path.clone()),
+        compute_device: Some(setup.compute_device_label.to_string()),
+        resolved_run: Some(setup.resolved_run),
+        resolved_warm_start: setup.resolved_warm_start,
     };
 
     tracing::info!("Starting training...");
     println!("Starting training...\n");
 
     // Run training
-    let outcome = run_platform_training(&config, platform, &output_path, &device, &options)?;
+    let outcome = run_platform_training(&config, platform, &output_path, &setup.device, &options)?;
 
     // Print results
     println!("\n------------------------------------------");
@@ -561,6 +641,14 @@ fn train_command(
         for file_path in &outcome.report_files {
             println!("  - {}", file_path.display());
         }
+    }
+
+    // Print updated latest_run.json path for default timestamped runs
+    if let Some(ref artifact_root) = options.resolved_run.and_then(|r| r.artifact_root) {
+        let latest_run_path = artifact_root.join("latest_run.json");
+        let msg = format!("\nUpdated: {}", latest_run_path.display());
+        tracing::info!("{}", msg);
+        println!("{}", msg);
     }
 
     println!("\n------------------------------------------");
@@ -852,5 +940,202 @@ mod tests {
         ];
         let cli = Cli::try_parse_from(args);
         assert!(cli.is_err(), "Should fail without --source-repo flag");
+    }
+
+    // T033: CLI unit tests for --warm-start flag parsing
+    #[test]
+    fn test_cli_warm_start_flag_parsing() {
+        // Test with platform root directory
+        let args = vec![
+            "durian-sonic",
+            "train",
+            "--platform",
+            "android",
+            "--warm-start",
+            "artifacts/durian_android",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_ok(), "Should parse --warm-start with platform root");
+
+        if let Ok(parsed) = cli {
+            match parsed.command {
+                Some(Commands::Train { warm_start, .. }) => {
+                    assert_eq!(warm_start, Some(PathBuf::from("artifacts/durian_android")));
+                }
+                _ => panic!("Expected Train command"),
+            }
+        }
+
+        // Test with direct .mpk file
+        let args = vec![
+            "durian-sonic",
+            "train",
+            "--platform",
+            "iphone",
+            "--warm-start",
+            "artifacts/durian_iphone/2026-12-26_17-13-42/model_epoch_45.mpk",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_ok(), "Should parse --warm-start with .mpk file");
+
+        if let Ok(parsed) = cli {
+            match parsed.command {
+                Some(Commands::Train { warm_start, .. }) => {
+                    assert_eq!(
+                        warm_start,
+                        Some(PathBuf::from(
+                            "artifacts/durian_iphone/2026-12-26_17-13-42/model_epoch_45.mpk"
+                        ))
+                    );
+                }
+                _ => panic!("Expected Train command"),
+            }
+        }
+
+        // Test with latest_run.json file
+        let args = vec![
+            "durian-sonic",
+            "train",
+            "--platform",
+            "android",
+            "--warm-start",
+            "artifacts/durian_android/latest_run.json",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(
+            cli.is_ok(),
+            "Should parse --warm-start with latest_run.json"
+        );
+
+        if let Ok(parsed) = cli {
+            match parsed.command {
+                Some(Commands::Train { warm_start, .. }) => {
+                    assert_eq!(
+                        warm_start,
+                        Some(PathBuf::from("artifacts/durian_android/latest_run.json"))
+                    );
+                }
+                _ => panic!("Expected Train command"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_cli_warm_start_without_platform_fails() {
+        // --warm-start requires --platform
+        let args = vec![
+            "durian-sonic",
+            "train",
+            "--warm-start",
+            "artifacts/durian_android",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(
+            cli.is_err(),
+            "Should fail when --warm-start is used without --platform"
+        );
+    }
+
+    #[test]
+    fn test_cli_train_default_output_is_none_and_banner_formatting() {
+        let args = vec!["durian-sonic", "train", "--platform", "android"];
+        let cli = Cli::try_parse_from(args).expect("Should parse default train args");
+
+        match cli.command {
+            Some(Commands::Train { output, .. }) => {
+                assert!(
+                    output.is_none(),
+                    "Omitting --output must default to None for timestamped isolation"
+                );
+            }
+            _ => panic!("Expected Train command"),
+        }
+
+        let default_banner = format_run_directory_banner(
+            Path::new("artifacts/durian_android/2026-12-26_17-13-42"),
+            RunOutputMode::DefaultTimestamped,
+        );
+        assert_eq!(
+            default_banner,
+            "Run Directory: artifacts/durian_android/2026-12-26_17-13-42 (default timestamped)"
+        );
+        assert!(!default_banner.contains(".mpk"));
+
+        let custom_banner =
+            format_run_directory_banner(Path::new("/tmp/custom_exp"), RunOutputMode::CustomOutput);
+        assert_eq!(
+            custom_banner,
+            "Run Directory: /tmp/custom_exp (custom output)"
+        );
+        assert!(!custom_banner.contains(".mpk"));
+    }
+
+    #[test]
+    fn test_cli_warm_start_and_flags_fail_fast_before_run_directory_creation() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let artifact_root = temp_dir.path().join("durian_iphone");
+        std::fs::create_dir_all(&artifact_root).unwrap();
+
+        // 1. Missing warm-start path must fail before creating any run directory
+        let missing_ws = temp_dir.path().join("does_not_exist.mpk");
+        let err_ws = validate_and_prepare_train_setup(
+            "iphone",
+            None,
+            Some(&missing_ws),
+            "cpu",
+            Some(&artifact_root),
+            None,
+        );
+        assert!(err_ws.is_err(), "Invalid --warm-start must fail fast");
+        assert_eq!(
+            std::fs::read_dir(&artifact_root).unwrap().count(),
+            0,
+            "No timestamped run directory may be created when --warm-start fails"
+        );
+
+        // 2. Legacy root without latest_run.json must fail before creating any run directory
+        let legacy_root = temp_dir.path().join("legacy_android");
+        std::fs::create_dir_all(&legacy_root).unwrap();
+        std::fs::write(legacy_root.join("model_epoch_14.mpk"), b"legacy").unwrap();
+        let err_legacy = validate_and_prepare_train_setup(
+            "iphone",
+            None,
+            Some(&legacy_root),
+            "cpu",
+            Some(&artifact_root),
+            None,
+        );
+        assert!(
+            err_legacy.is_err(),
+            "Legacy root missing latest_run.json must fail fast"
+        );
+        assert_eq!(std::fs::read_dir(&artifact_root).unwrap().count(), 0);
+
+        // 3. Invalid --exclude-target-eval must fail before creating any run directory
+        let err_exclude = validate_and_prepare_train_setup(
+            "android",
+            Some("banana"),
+            None,
+            "cpu",
+            Some(&artifact_root),
+            None,
+        );
+        assert!(
+            err_exclude.is_err(),
+            "Invalid --exclude-target-eval must fail fast"
+        );
+        assert_eq!(std::fs::read_dir(&artifact_root).unwrap().count(), 0);
+
+        // 4. Invalid --device must fail before creating any run directory
+        let err_device = validate_and_prepare_train_setup(
+            "android",
+            None,
+            None,
+            "tpu",
+            Some(&artifact_root),
+            None,
+        );
+        assert!(err_device.is_err(), "Invalid --device must fail fast");
+        assert_eq!(std::fs::read_dir(&artifact_root).unwrap().count(), 0);
     }
 }

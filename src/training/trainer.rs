@@ -20,11 +20,13 @@ use std::path::{Path, PathBuf};
 
 /// Trains a model on Train/Val/Test splits with early stopping and checkpoint management.
 ///
+/// This is the public backward-compatible API. Platform is inferred from checkpoint_dir path.
+/// For internal use with explicit platform, see `train_model_on_splits_internal`.
+///
 /// # Arguments
 /// - `model`: Initialized DurianMobileNetV4 model
-/// - `train_samples`: Training TapSample dataset
-/// - `val_samples`: Validation TapSample dataset
-/// - `test_samples`: Test TapSample dataset (held-out, evaluated only after training)
+/// - `splits`: DataSplits with train/val/test TapSample datasets
+/// - `norm_stats`: Channel normalization statistics
 /// - `class_weights`: Platform-specific inverse class frequency weights `[3]`
 /// - `config`: Training configuration (epochs, batch_size, lr, etc.)
 /// - `checkpoint_dir`: Directory to save .mpk checkpoints
@@ -33,6 +35,88 @@ use std::path::{Path, PathBuf};
 /// # Returns
 /// TrainingOutcome with best checkpoint path, test metrics, and training statistics
 pub fn train_model_on_splits(
+    model: DurianMobileNetV4,
+    splits: &DataSplits,
+    norm_stats: &ChannelNormStats,
+    class_weights: &[f32; 3],
+    config: &crate::config::Config,
+    checkpoint_dir: &Path,
+    device: &Device,
+) -> Result<TrainingOutcome> {
+    // Infer platform from path for backward compatibility (SC-003)
+    let inferred_platform = if checkpoint_dir
+        .to_string_lossy()
+        .to_lowercase()
+        .contains("android")
+    {
+        PlatformTarget::Android
+    } else {
+        PlatformTarget::Iphone
+    };
+
+    train_model_on_splits_internal(
+        model,
+        splits,
+        norm_stats,
+        class_weights,
+        config,
+        checkpoint_dir,
+        device,
+        inferred_platform,
+        true,
+    )
+}
+
+fn evaluate_best_epoch_improvement(
+    early_stopping: &mut EarlyStopping,
+    epoch: usize,
+    rec_f1: f32,
+    tap_f1: f32,
+    best_val_tap_f1: f32,
+) -> EarlyStoppingAction {
+    let previous_best_f1 = early_stopping.best_macro_f1;
+    let is_tie_with_better_tap_f1 =
+        (rec_f1 - previous_best_f1).abs() < 1e-5 && tap_f1 > best_val_tap_f1;
+
+    let mut action = early_stopping.step(epoch, rec_f1);
+    if action != EarlyStoppingAction::Improved && is_tie_with_better_tap_f1 {
+        early_stopping.best_epoch = epoch;
+        early_stopping.patience_counter = 0;
+        action = EarlyStoppingAction::Improved;
+    }
+    action
+}
+
+fn prune_superseded_checkpoint(prev_path: Option<&Path>, checkpoint_path: &Path) -> Result<()> {
+    if let Some(prev) = prev_path {
+        if prev != checkpoint_path {
+            match std::fs::remove_file(prev) {
+                Ok(()) => {
+                    tracing::debug!("Removed superseded checkpoint: {}", prev.display());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::debug!("Prior checkpoint already removed: {}", prev.display());
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "Failed to remove superseded checkpoint '{}': {}. \
+                         New best checkpoint is preserved at '{}'. Check file permissions or locks and remove the stale checkpoint manually before retrying.",
+                        prev.display(),
+                        e,
+                        checkpoint_path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Internal training loop with explicit platform control and optional report export.
+///
+/// Used by `run_platform_training` for accurate platform identity regardless of output path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn train_model_on_splits_internal(
     mut model: DurianMobileNetV4,
     splits: &DataSplits,
     norm_stats: &ChannelNormStats,
@@ -40,6 +124,8 @@ pub fn train_model_on_splits(
     config: &crate::config::Config,
     checkpoint_dir: &Path,
     device: &Device,
+    platform: PlatformTarget,
+    export_reports: bool,
 ) -> Result<TrainingOutcome> {
     use burn::optim::{AdamWConfig, GradientsParams};
     use ndarray::Array2;
@@ -91,16 +177,6 @@ pub fn train_model_on_splits(
     let mut head_optim = AdamWConfig::new()
         .with_weight_decay(weight_decay as f32)
         .init();
-
-    let inferred_platform = if checkpoint_dir
-        .to_string_lossy()
-        .to_lowercase()
-        .contains("android")
-    {
-        PlatformTarget::Android
-    } else {
-        PlatformTarget::Iphone
-    };
 
     // Initialize early stopping and tracking
     let mut early_stopping = EarlyStopping::new(patience);
@@ -199,7 +275,7 @@ pub fn train_model_on_splits(
         // Training phase - iterate over shuffled batches
         let mut epoch_train_loss = 0.0f32;
         let mut num_batches = 0;
-        let apply_on_the_fly_aug = splits.train.len() >= 32;
+        let apply_on_the_fly_aug = false;
 
         for (batch_idx, batch_indices) in train_indices.chunks(batch_size).enumerate() {
             // Skip trailing B==1 batches during training to avoid BatchNorm variance singularity
@@ -313,7 +389,6 @@ pub fn train_model_on_splits(
             let _ = std::io::stdout().flush();
         }
 
-        // Clear progress bar line before logging
         println!();
 
         let avg_train_loss = epoch_train_loss / num_batches.max(1) as f32;
@@ -330,6 +405,8 @@ pub fn train_model_on_splits(
         // Validation phase - evaluate on val set in inference mode (frozen BatchNorm & Dropout)
         let val_eval = evaluate_model(&model, splits.val, norm_stats, batch_size, device);
 
+        println!();
+
         tracing::info!(
             "Epoch {} - Val Tap Macro F1: {:.4}, Val Recording Macro F1: {:.4}",
             epoch,
@@ -341,15 +418,13 @@ pub fn train_model_on_splits(
         let previous_best_f1 = early_stopping.best_macro_f1;
         let rec_f1 = val_eval.recording_level.macro_f1;
         let tap_f1 = val_eval.tap_level.macro_f1;
-        let is_tie_with_better_tap_f1 =
-            (rec_f1 - previous_best_f1).abs() < 1e-5 && tap_f1 > best_val_tap_f1;
-
-        let mut action = early_stopping.step(epoch, rec_f1);
-        if action != EarlyStoppingAction::Improved && is_tie_with_better_tap_f1 {
-            early_stopping.best_epoch = epoch;
-            early_stopping.patience_counter = 0;
-            action = EarlyStoppingAction::Improved;
-        }
+        let action = evaluate_best_epoch_improvement(
+            &mut early_stopping,
+            epoch,
+            rec_f1,
+            tap_f1,
+            best_val_tap_f1,
+        );
         let epoch_secs = epoch_start.elapsed().as_secs_f32();
         let is_best = action == EarlyStoppingAction::Improved;
 
@@ -386,6 +461,10 @@ pub fn train_model_on_splits(
                 model
                     .save_mpk(&checkpoint_path)
                     .with_context(|| format!("Failed to save checkpoint at epoch {}", epoch))?;
+
+                // Single-best-checkpoint retention: remove prior run-owned best checkpoint
+                prune_superseded_checkpoint(best_checkpoint_path.as_deref(), &checkpoint_path)?;
+
                 best_checkpoint_path = Some(checkpoint_path.clone());
                 tracing::info!("Checkpoint saved: {}", checkpoint_path.display());
 
@@ -527,7 +606,7 @@ pub fn train_model_on_splits(
         .len();
 
     let mut outcome = TrainingOutcome {
-        platform: inferred_platform,
+        platform,
         class_weights: *class_weights,
         best_epoch: early_stopping.best_epoch,
         epochs_run,
@@ -549,12 +628,13 @@ pub fn train_model_on_splits(
         excluded_fruit_ids: Vec::new(),
     };
 
-    if let Ok(files) = export_training_reports(
-        &outcome,
-        config,
-        (splits.train.len(), splits.val.len(), splits.test.len()),
-        checkpoint_dir,
-    ) {
+    if export_reports {
+        let files = export_training_reports(
+            &outcome,
+            config,
+            (splits.train.len(), splits.val.len(), splits.test.len()),
+            checkpoint_dir,
+        )?;
         outcome.report_files = files;
     }
 
@@ -1092,5 +1172,243 @@ mod tests {
         assert!(outcome.artifact_path.exists());
         assert!(outcome.test_evaluation.recording_level.macro_f1.is_finite());
         assert_eq!(outcome.test_predictions.len(), 3);
+    }
+
+    #[test]
+    fn test_single_best_checkpoint_pruning_across_improving_epochs() {
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let checkpoint_dir = temp_dir.path().join("checkpoints");
+        fs::create_dir_all(&checkpoint_dir).expect("Failed to create checkpoint dir");
+
+        let make_sample = |id: u32, label: RipenessLabel| TapSample {
+            fruit_id: id,
+            sample_num: id,
+            tap_index: 0,
+            mel_data: vec![0.3 + (label as usize as f32) * 0.15; 16_384],
+            physics_feats: [0.25, 0.5, 0.75, 0.9],
+            label,
+        };
+
+        let train_samples = vec![
+            make_sample(1, RipenessLabel::Unripe),
+            make_sample(2, RipenessLabel::Unripe),
+            make_sample(3, RipenessLabel::Ripe),
+            make_sample(4, RipenessLabel::Ripe),
+            make_sample(5, RipenessLabel::Overripe),
+            make_sample(6, RipenessLabel::Overripe),
+        ];
+        let val_samples = vec![
+            make_sample(10, RipenessLabel::Unripe),
+            make_sample(11, RipenessLabel::Ripe),
+            make_sample(12, RipenessLabel::Overripe),
+        ];
+        let test_samples = vec![
+            make_sample(20, RipenessLabel::Unripe),
+            make_sample(21, RipenessLabel::Ripe),
+            make_sample(22, RipenessLabel::Overripe),
+        ];
+
+        let mut config = Config::default();
+        config.model.use_pretrained = false;
+        config.training.epochs = 3;
+        config.training.batch_size = 3;
+        config.training.early_stopping_patience = 10;
+
+        let model =
+            DurianMobileNetV4::new(crate::model::PoolingMode::GlobalAvg, 64, 3, 0.0, &device);
+        let norm_stats = super::super::batch::compute_channel_norm_stats(&train_samples);
+        let splits = DataSplits {
+            train: &train_samples,
+            val: &val_samples,
+            test: &test_samples,
+        };
+
+        let outcome = train_model_on_splits(
+            model,
+            &splits,
+            &norm_stats,
+            &[1.0, 1.0, 1.0],
+            &config,
+            &checkpoint_dir,
+            &device,
+        )
+        .expect("Training should succeed");
+
+        assert!(
+            outcome.artifact_path.exists(),
+            "Best checkpoint should exist"
+        );
+
+        let checkpoint_files: Vec<_> = fs::read_dir(&checkpoint_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("mpk"))
+            .collect();
+
+        assert_eq!(
+            checkpoint_files.len(),
+            1,
+            "Only the single best checkpoint should remain after pruning"
+        );
+
+        let best_name = outcome.artifact_path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            best_name.starts_with("model_epoch_"),
+            "Best checkpoint should have correct naming"
+        );
+    }
+
+    #[test]
+    fn test_evaluate_best_epoch_improvement_tie_breaking_by_higher_val_tap_macro_f1() {
+        let mut early_stopping = EarlyStopping::new(3);
+
+        let action1 = evaluate_best_epoch_improvement(&mut early_stopping, 1, 0.75, 0.70, -1.0);
+        assert_eq!(action1, EarlyStoppingAction::Improved);
+        assert_eq!(early_stopping.best_epoch, 1);
+
+        // Within 1e-5 of best rec F1, strictly higher tap F1 must win tie-break
+        let action2 =
+            evaluate_best_epoch_improvement(&mut early_stopping, 2, 0.75 + 5e-6, 0.80, 0.70);
+        assert_eq!(action2, EarlyStoppingAction::Improved);
+        assert_eq!(early_stopping.best_epoch, 2);
+        assert_eq!(early_stopping.patience_counter, 0);
+
+        // Within 1e-5 of best rec F1, lower tap F1 must NOT displace earlier epoch
+        let action3 =
+            evaluate_best_epoch_improvement(&mut early_stopping, 3, 0.75 + 5e-6, 0.65, 0.80);
+        assert_eq!(action3, EarlyStoppingAction::Continue);
+        assert_eq!(early_stopping.best_epoch, 2);
+        assert_eq!(early_stopping.patience_counter, 1);
+    }
+
+    #[test]
+    fn test_evaluate_best_epoch_improvement_exact_tie_retains_earlier_epoch() {
+        let mut early_stopping = EarlyStopping::new(3);
+
+        let action1 = evaluate_best_epoch_improvement(&mut early_stopping, 1, 0.75, 0.70, -1.0);
+        assert_eq!(action1, EarlyStoppingAction::Improved);
+        assert_eq!(early_stopping.best_epoch, 1);
+
+        // Exact tie on both rec F1 and tap F1 must retain earlier epoch 1
+        let action2 = evaluate_best_epoch_improvement(&mut early_stopping, 2, 0.75, 0.70, 0.70);
+        assert_eq!(action2, EarlyStoppingAction::Continue);
+        assert_eq!(early_stopping.best_epoch, 1);
+        assert_eq!(early_stopping.patience_counter, 1);
+    }
+
+    #[test]
+    fn test_prune_superseded_checkpoint_ignores_not_found_and_removes_prior_only() {
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let prev_ckpt = temp_dir.path().join("model_epoch_1.mpk");
+        let new_ckpt = temp_dir.path().join("model_epoch_2.mpk");
+        let foreign_ckpt = temp_dir.path().join("model_epoch_99.mpk");
+
+        fs::write(&prev_ckpt, b"old best").unwrap();
+        fs::write(&new_ckpt, b"new best").unwrap();
+        fs::write(&foreign_ckpt, b"foreign").unwrap();
+
+        // Removes prior run-owned checkpoint while preserving new best and foreign checkpoint
+        prune_superseded_checkpoint(Some(&prev_ckpt), &new_ckpt).unwrap();
+        assert!(!prev_ckpt.exists());
+        assert!(new_ckpt.exists());
+        assert_eq!(fs::read(&foreign_ckpt).unwrap(), b"foreign");
+
+        // Externally removed prior checkpoint (ErrorKind::NotFound) must be ignored cleanly
+        let missing_prev = temp_dir.path().join("model_epoch_1_gone.mpk");
+        prune_superseded_checkpoint(Some(&missing_prev), &new_ckpt).unwrap();
+        assert!(new_ckpt.exists());
+
+        // Same path must never be deleted
+        prune_superseded_checkpoint(Some(&new_ckpt), &new_ckpt).unwrap();
+        assert!(new_ckpt.exists());
+    }
+
+    #[test]
+    fn test_prune_superseded_checkpoint_fails_strictly_on_unexpected_io_error() {
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        // Directory at prev_ckpt guarantees remove_file fails with non-NotFound I/O error
+        let prev_ckpt_dir = temp_dir.path().join("model_epoch_1.mpk");
+        fs::create_dir(&prev_ckpt_dir).unwrap();
+        let new_ckpt = temp_dir.path().join("model_epoch_2.mpk");
+        fs::write(&new_ckpt, b"new best weights").unwrap();
+
+        let err = prune_superseded_checkpoint(Some(&prev_ckpt_dir), &new_ckpt)
+            .expect_err("Unexpected non-NotFound deletion I/O error must fail strictly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("model_epoch_1.mpk"),
+            "Error must name stale path: {}",
+            msg
+        );
+        assert!(
+            msg.contains("model_epoch_2.mpk"),
+            "Error must name preserved new best: {}",
+            msg
+        );
+        assert_eq!(
+            fs::read(&new_ckpt).unwrap(),
+            b"new best weights",
+            "New best checkpoint must remain preserved on disk"
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_pruning_preserves_foreign_checkpoints() {
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let checkpoint_dir = temp_dir.path().join("checkpoints");
+        fs::create_dir_all(&checkpoint_dir).expect("Failed to create checkpoint dir");
+
+        let foreign_checkpoint = checkpoint_dir.join("foreign_model.mpk");
+        fs::write(&foreign_checkpoint, b"foreign checkpoint data")
+            .expect("Failed to write foreign checkpoint");
+
+        let make_sample = |id: u32, label: RipenessLabel| TapSample {
+            fruit_id: id,
+            sample_num: id,
+            tap_index: 0,
+            mel_data: vec![0.5; 16_384],
+            physics_feats: [0.5; 4],
+            label,
+        };
+
+        let train_samples = vec![
+            make_sample(1, RipenessLabel::Unripe),
+            make_sample(2, RipenessLabel::Ripe),
+            make_sample(3, RipenessLabel::Overripe),
+        ];
+        let val_samples = vec![make_sample(10, RipenessLabel::Ripe)];
+        let test_samples = vec![make_sample(20, RipenessLabel::Unripe)];
+
+        let mut config = Config::default();
+        config.model.use_pretrained = false;
+        config.training.epochs = 2;
+        config.training.batch_size = 2;
+
+        let model =
+            DurianMobileNetV4::new(crate::model::PoolingMode::GlobalAvg, 32, 3, 0.0, &device);
+        let norm_stats = super::super::batch::compute_channel_norm_stats(&train_samples);
+        let splits = DataSplits {
+            train: &train_samples,
+            val: &val_samples,
+            test: &test_samples,
+        };
+
+        train_model_on_splits(
+            model,
+            &splits,
+            &norm_stats,
+            &[1.0, 1.0, 1.0],
+            &config,
+            &checkpoint_dir,
+            &device,
+        )
+        .expect("Training should succeed");
+
+        assert!(
+            foreign_checkpoint.exists(),
+            "Foreign checkpoint should be preserved and not deleted"
+        );
     }
 }

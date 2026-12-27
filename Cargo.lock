@@ -2542,6 +2542,7 @@ dependencies = [
  "anyhow",
  "approx",
  "burn",
+ "chrono",
  "clap",
  "criterion",
  "csv",
