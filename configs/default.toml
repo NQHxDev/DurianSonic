@@ -31,6 +31,7 @@ stage1_epochs = 5
 stage1_learning_rate = 0.001
 backbone_lr_multiplier = 0.1
 stage2_min_epochs = 5
+enable_augmentation = true
 
 [model]
 architecture = "mobilenetv4_conv_small"

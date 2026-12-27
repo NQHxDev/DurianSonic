@@ -59,7 +59,7 @@
 //! from coupling to implementation details:
 //!
 //! - **All submodules are declared private** (`mod <name>;`, never `pub mod`)
-//! - **38 public symbols are re-exported explicitly** via individual `pub use` statements
+//! - **40 public symbols are re-exported explicitly** via individual `pub use` statements
 //!   (zero glob re-exports like `pub use submodule::*;`)
 //! - **Internal cross-submodule helpers use `pub(super)` visibility** (never `pub(crate)`)
 //!   and are never re-exported publicly:
@@ -207,8 +207,11 @@ pub use metrics::ConfusionMatrix3x3;
 // Public API: DSP Extraction (2 items)
 pub use extraction::{extract_dataset_tap_samples, extract_tap_samples_from_waveform};
 
-// Public API: Batch & Normalization (3 items)
-pub use batch::{collate_tap_batch, collate_tap_batch_3ch, compute_channel_norm_stats};
+// Public API: Batch & Normalization (5 items)
+pub use batch::{
+    collate_tap_batch, collate_tap_batch_3ch, compute_channel_norm_stats, compute_delta_on_device,
+    OnDeviceBatchPreparer,
+};
 
 // Public API: Loss (1 item)
 pub use loss::weighted_cross_entropy_loss;

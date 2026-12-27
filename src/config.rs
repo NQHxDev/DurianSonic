@@ -183,7 +183,8 @@ impl Default for DatasetConfig {
 /// Training hyperparameters configuration
 ///
 /// Specifies model training parameters including epochs, batch size, learning rate,
-/// regularization, early stopping criteria, and two-stage fine-tuning parameters.
+/// regularization, early stopping criteria, two-stage fine-tuning parameters, and
+/// on-the-fly augmentation toggle.
 ///
 /// # Examples
 ///
@@ -201,6 +202,7 @@ impl Default for DatasetConfig {
 ///     stage1_learning_rate: 0.001,
 ///     backbone_lr_multiplier: 0.1,
 ///     stage2_min_epochs: 5,
+///     enable_augmentation: true,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,6 +224,8 @@ pub struct TrainingConfig {
     pub backbone_lr_multiplier: f64,
     #[serde(default = "default_stage2_min_epochs")]
     pub stage2_min_epochs: usize,
+    #[serde(default = "default_enable_augmentation")]
+    pub enable_augmentation: bool,
 }
 
 fn default_weight_decay() -> f64 {
@@ -250,6 +254,10 @@ fn default_backbone_lr_multiplier() -> f64 {
 
 fn default_stage2_min_epochs() -> usize {
     5
+}
+
+fn default_enable_augmentation() -> bool {
+    true
 }
 
 /// Model architecture configuration
@@ -402,6 +410,7 @@ impl Default for Config {
                 stage1_learning_rate: 0.001,
                 backbone_lr_multiplier: 0.1,
                 stage2_min_epochs: 5,
+                enable_augmentation: true,
             },
             model: ModelConfig {
                 hidden_layers: vec![],
@@ -1446,5 +1455,79 @@ mod tests {
         let result = Config::from_file(temp_file.path());
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), ConfigError::ParseError(_)));
+    }
+
+    #[test]
+    fn test_training_config_enable_augmentation_default() {
+        let config = Config::default();
+        assert!(config.training.enable_augmentation);
+    }
+
+    #[test]
+    fn test_training_config_enable_augmentation_from_default_toml() {
+        let config = Config::load_default().unwrap();
+        assert!(config.training.enable_augmentation);
+    }
+
+    #[test]
+    fn test_training_config_enable_augmentation_legacy_toml_defaults_true() {
+        let legacy_toml = r#"
+            [dsp]
+            sample_rate = 22_050
+            n_fft = 1024
+            hop_length = 128
+            n_mels = 128
+            top_db = 80.0
+
+            [dataset]
+            data_dir = "data"
+            train_ratio = 0.70
+            val_ratio = 0.15
+            test_ratio = 0.15
+
+            [training]
+            epochs = 50
+            batch_size = 32
+            learning_rate = 0.001
+
+            [model]
+            hidden_layers = [128, 64]
+            activation = "relu"
+            architecture = "mobilenetv4_conv_small"
+            input_channels = 3
+            num_classes = 3
+            dropout = 0.3
+            "#;
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(legacy_toml.as_bytes()).unwrap();
+
+        let config = Config::from_file(temp_file.path()).unwrap();
+        assert!(config.training.enable_augmentation);
+    }
+
+    #[test]
+    fn test_training_config_enable_augmentation_roundtrip_true() {
+        let mut config = Config::default();
+        config.training.enable_augmentation = true;
+
+        let temp_file = NamedTempFile::new().unwrap();
+        config.save_to_file(temp_file.path()).unwrap();
+
+        let loaded_config = Config::from_file(temp_file.path()).unwrap();
+        assert!(loaded_config.training.enable_augmentation);
+        assert_eq!(loaded_config, config);
+    }
+
+    #[test]
+    fn test_training_config_enable_augmentation_roundtrip_false() {
+        let mut config = Config::default();
+        config.training.enable_augmentation = false;
+
+        let temp_file = NamedTempFile::new().unwrap();
+        config.save_to_file(temp_file.path()).unwrap();
+
+        let loaded_config = Config::from_file(temp_file.path()).unwrap();
+        assert!(!loaded_config.training.enable_augmentation);
+        assert_eq!(loaded_config, config);
     }
 }
