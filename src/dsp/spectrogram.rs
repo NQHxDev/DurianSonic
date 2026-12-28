@@ -76,18 +76,19 @@ impl SpectrogramConfig {
 
 /// Compute single-pass STFT power spectrogram using RealFFT.
 ///
-/// Uses 1024-point FFT with 128-sample hop, always producing shape (513, 128).
+/// Computes `cfg.n_fft`-point FFT with `cfg.hop_length`-sample hop across a fixed
+/// 128 frames, producing shape `(cfg.n_fft / 2 + 1, 128)` (`(513, 128)` with default config).
 /// Each frame is Hann-windowed before FFT. Power = |FFT|^2 (unfloored raw power).
 /// Out-of-bounds frames are zero-padded.
 ///
 /// # Arguments
 ///
 /// * `audio` - Input mono waveform (typically 17,640 samples for 0.8s window)
-/// * `cfg` - Spectrogram configuration
+/// * `cfg` - Spectrogram configuration (`n_fft > 0`, power of two)
 ///
 /// # Returns
 ///
-/// Power spectrogram of shape (513, 128) with unfloored raw power values
+/// Power spectrogram of shape `(cfg.n_fft / 2 + 1, 128)` with unfloored raw power values
 ///
 /// # Examples
 ///
@@ -104,13 +105,20 @@ pub fn compute_power_spectrogram(audio: &[f32], cfg: &SpectrogramConfig) -> Arra
     use std::f32::consts::PI;
 
     let n_fft = cfg.n_fft;
+    assert!(
+        n_fft > 0 && n_fft.is_power_of_two(),
+        "SpectrogramConfig::n_fft must be a non-zero power of two, got {}",
+        n_fft
+    );
     let hop = cfg.hop_length;
     let n_bins = n_fft / 2 + 1;
     let target_frames = 128;
 
     let mut planner = RealFftPlanner::<f32>::new();
     let r2c = planner.plan_fft_forward(n_fft);
+    let mut windowed = r2c.make_input_vec();
     let mut spectrum = r2c.make_output_vec();
+    let mut scratch = r2c.make_scratch_vec();
 
     let hann: Vec<f32> = (0..n_fft)
         .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / n_fft as f32).cos()))
@@ -120,16 +128,16 @@ pub fn compute_power_spectrogram(audio: &[f32], cfg: &SpectrogramConfig) -> Arra
 
     for frame_idx in 0..target_frames {
         let frame_start = frame_idx * hop;
-        let mut windowed = vec![0.0f32; n_fft];
+        let valid = audio.len().saturating_sub(frame_start).min(n_fft);
 
-        for i in 0..n_fft {
-            let sample_idx = frame_start + i;
-            if sample_idx < audio.len() {
-                windowed[i] = audio[sample_idx] * hann[i];
-            }
+        for i in 0..valid {
+            windowed[i] = audio[frame_start + i] * hann[i];
         }
+        windowed[valid..].fill(0.0);
 
-        r2c.process(&mut windowed, &mut spectrum).unwrap_or(());
+        // Invariant: windowed, spectrum, and scratch were created by r2c for n_fft.
+        r2c.process_with_scratch(&mut windowed, &mut spectrum, &mut scratch)
+            .expect("RealFFT forward pass cannot fail when buffer lengths match planned n_fft");
 
         for (bin, complex_val) in spectrum.iter().enumerate() {
             let power = complex_val.re * complex_val.re + complex_val.im * complex_val.im;
@@ -471,40 +479,42 @@ mod tests {
         let filters =
             build_mel_filterbank(cfg.sample_rate, cfg.n_fft, cfg.n_mels, cfg.fmin, cfg.fmax);
 
-        let bin_freqs: Vec<f32> = (0..cfg.num_freq_bins())
-            .map(|i| i as f32 * cfg.sample_rate as f32 / cfg.n_fft as f32)
+        let mel_min = hz_to_mel(cfg.fmin);
+        let mel_max = hz_to_mel(cfg.fmax);
+        let mel_points: Vec<f32> = (0..=cfg.n_mels + 1)
+            .map(|i| mel_to_hz(mel_min + (mel_max - mel_min) * i as f32 / (cfg.n_mels + 1) as f32))
             .collect();
+        let df = cfg.sample_rate as f32 / cfg.n_fft as f32;
+        let mut checked_area_filters = 0usize;
 
         for m in 0..cfg.n_mels {
             let row = filters.row(m);
-            let mut non_zero_indices = Vec::new();
-            let mut sum = 0.0;
+            let non_zero_count = row.iter().filter(|&&val| val > 0.0).count();
+            let sum: f32 = row.iter().sum();
 
-            for (k, &val) in row.iter().enumerate() {
-                if val > 0.0 {
-                    non_zero_indices.push(k);
-                    sum += val;
-                }
-            }
+            if non_zero_count >= 3 {
+                let expected_enorm = 2.0 / (mel_points[m + 2] - mel_points[m]).max(1e-8);
+                let peak_val = row.iter().cloned().fold(0.0f32, f32::max);
 
-            if non_zero_indices.len() >= 3 {
-                let f_left = bin_freqs[non_zero_indices[0]];
-                let f_right = bin_freqs[*non_zero_indices.last().unwrap()];
-                let bandwidth = f_right - f_left;
+                assert!(
+                    peak_val > 0.0 && peak_val <= expected_enorm + 1e-5,
+                    "Mel filter {} peak {} must be in (0, {}]",
+                    m,
+                    peak_val,
+                    expected_enorm
+                );
 
-                if bandwidth > 0.0 {
-                    let expected_enorm = 2.0 / bandwidth.max(1e-8);
-                    let peak_val = row.iter().cloned().fold(0.0f32, f32::max);
-
-                    let tolerance = expected_enorm * 0.1;
+                // For well-resolved bands (>= 5 FFT bins), Riemann area integrates to ~1.0.
+                if non_zero_count >= 5 {
+                    let area = sum * df;
                     assert!(
-                        (peak_val - expected_enorm).abs() < tolerance || peak_val > 0.0,
-                        "Mel filter {} peak {} should approximate Slaney enorm {} (bandwidth {} Hz)",
+                        (area - 1.0).abs() < 0.1,
+                        "Mel filter {} Slaney discrete area {} should be close to 1.0 (bins={})",
                         m,
-                        peak_val,
-                        expected_enorm,
-                        bandwidth
+                        area,
+                        non_zero_count
                     );
+                    checked_area_filters += 1;
                 }
 
                 assert!(
@@ -515,5 +525,10 @@ mod tests {
                 );
             }
         }
+        assert!(
+            checked_area_filters > 50,
+            "Expected > 50 well-resolved Mel filters checked for Slaney area, got {}",
+            checked_area_filters
+        );
     }
 }

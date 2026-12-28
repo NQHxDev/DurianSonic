@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// Resample mono audio from source to target sample rate.
 ///
-/// Uses rubato 5.1.0 FFT resampling with anti-aliasing filter and automatic
+/// Uses rubato FFT resampling with anti-aliasing filter and automatic
 /// startup delay trimming. Identity passthrough when src_sr == target_sr.
 ///
 /// # Arguments
@@ -76,7 +76,7 @@ pub fn resample_mono(samples: &[f32], src_sr: u32, target_sr: u32) -> Result<Vec
 /// Decode multi-format audio file to mono at target sample rate.
 ///
 /// Supports iPhone .m4a (AAC-LC in ISO/MP4) and Android .wav (16-bit PCM Stereo 48kHz)
-/// via symphonia 0.6.1. Multi-channel frames are downmixed to mono by arithmetic mean.
+/// via symphonia. Multi-channel frames are downmixed to mono by arithmetic mean.
 ///
 /// # Arguments
 ///
@@ -119,8 +119,8 @@ pub fn decode_audio_to_mono(path: &Path, target_sr: u32) -> Result<Vec<f32>> {
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension() {
-        hint.with_extension(ext.to_str().unwrap_or(""));
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
     }
 
     let mut format = symphonia::default::get_probe()
@@ -130,48 +130,60 @@ pub fn decode_audio_to_mono(path: &Path, target_sr: u32) -> Result<Vec<f32>> {
             FormatOptions::default(),
             MetadataOptions::default(),
         )
-        .context("Failed to probe audio format")?;
+        .with_context(|| format!("Failed to probe audio format: {}", path.display()))?;
 
     let track = format
         .default_track(TrackType::Audio)
-        .ok_or_else(|| anyhow!("No default audio track found"))?;
+        .ok_or_else(|| anyhow!("No default audio track found in '{}'", path.display()))?;
 
     let track_id = track.id;
     let codec_params = track
         .codec_params
         .as_ref()
-        .ok_or_else(|| anyhow!("No codec parameters available"))?;
+        .ok_or_else(|| anyhow!("No codec parameters available in '{}'", path.display()))?;
 
     let audio_params = codec_params
         .audio()
-        .ok_or_else(|| anyhow!("Not an audio codec"))?;
+        .ok_or_else(|| anyhow!("Not an audio codec in '{}'", path.display()))?;
 
     let src_sr = audio_params
         .sample_rate
-        .ok_or_else(|| anyhow!("Unknown source sample rate"))?;
+        .ok_or_else(|| anyhow!("Unknown source sample rate in '{}'", path.display()))?;
 
-    anyhow::ensure!(src_sr > 0, "Source sample rate must be > 0");
+    anyhow::ensure!(
+        src_sr > 0,
+        "Source sample rate must be > 0 in '{}'",
+        path.display()
+    );
 
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
-        .context("Failed to create audio decoder")?;
+        .with_context(|| format!("Failed to create audio decoder for '{}'", path.display()))?;
 
     let mut mono_samples = Vec::new();
     let mut interleaved_buf = Vec::new();
 
-    while let Some(packet) = format.next_packet()? {
+    while let Some(packet) = format
+        .next_packet()
+        .with_context(|| format!("Failed to read audio packet from '{}'", path.display()))?
+    {
         if packet.track_id != track_id {
             continue;
         }
 
         let decoded = decoder
             .decode(&packet)
-            .context("Failed to decode audio packet")?;
+            .with_context(|| format!("Failed to decode audio packet from '{}'", path.display()))?;
 
         interleaved_buf.clear();
         decoded.copy_to_vec_interleaved(&mut interleaved_buf);
 
         let channels = decoded.spec().channels().count();
+        anyhow::ensure!(
+            channels > 0,
+            "Decoded audio packet in '{}' reports 0 channels",
+            path.display()
+        );
 
         if channels == 1 {
             mono_samples.extend_from_slice(&interleaved_buf);
@@ -183,7 +195,11 @@ pub fn decode_audio_to_mono(path: &Path, target_sr: u32) -> Result<Vec<f32>> {
         }
     }
 
-    anyhow::ensure!(!mono_samples.is_empty(), "Decoded audio stream is empty");
+    anyhow::ensure!(
+        !mono_samples.is_empty(),
+        "Decoded audio stream is empty in '{}'",
+        path.display()
+    );
 
     if src_sr == target_sr {
         Ok(mono_samples)
@@ -224,6 +240,28 @@ mod tests {
         for &val in &result {
             assert!(val.is_finite());
         }
+
+        // Constitution §III: verify the 440 Hz sinusoid frequency content survives 48k -> 22.05k resampling
+        // via Goertzel/DFT magnitude at 440 Hz vs off-frequency 1000 Hz on the steady-state interior.
+        let interior = &result[200..result.len().saturating_sub(200)];
+        let dft_mag = |target_hz: f32| -> f32 {
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for (i, &x) in interior.iter().enumerate() {
+                let angle = 2.0 * std::f32::consts::PI * target_hz * i as f32 / sr_target as f32;
+                re += x * angle.cos();
+                im -= x * angle.sin();
+            }
+            (re * re + im * im).sqrt() / interior.len() as f32
+        };
+        let mag_440 = dft_mag(440.0);
+        let mag_1000 = dft_mag(1000.0);
+        assert!(
+            mag_440 > 0.4 && mag_440 > mag_1000 * 10.0,
+            "440 Hz signal should be preserved after resampling (mag_440={}, mag_1000={})",
+            mag_440,
+            mag_1000
+        );
     }
 
     #[test]
@@ -373,5 +411,49 @@ mod tests {
             result.is_err(),
             "Should return error for 0-sample audio stream"
         );
+    }
+
+    #[test]
+    fn test_decode_synthetic_stereo_wav_arithmetic_mean_downmix() {
+        use std::io::Write;
+        use tempfile::Builder;
+
+        let mut temp_file = Builder::new().suffix(".wav").tempfile().unwrap();
+        let num_frames: usize = 64;
+        let data_bytes = (num_frames * 2 * 2) as u32;
+
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+        wav.extend_from_slice(&22_050u32.to_le_bytes());
+        wav.extend_from_slice(&(22_050u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+        // Left = +16384 (~+0.5), Right = -8192 (~-0.25) -> mean = +4096 / 32768 = +0.125
+        for _ in 0..num_frames {
+            wav.extend_from_slice(&16_384i16.to_le_bytes());
+            wav.extend_from_slice(&(-8_192i16).to_le_bytes());
+        }
+
+        temp_file.write_all(&wav).unwrap();
+        temp_file.flush().unwrap();
+
+        let mono = decode_audio_to_mono(temp_file.path(), 22_050).unwrap();
+        assert_eq!(mono.len(), num_frames);
+        for &s in &mono {
+            assert!(
+                (s - 0.125).abs() < 1e-3,
+                "Expected stereo arithmetic mean ~0.125, got {}",
+                s
+            );
+        }
     }
 }

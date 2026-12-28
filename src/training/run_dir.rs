@@ -383,9 +383,10 @@ fn validate_latest_run_reference(reference: &LatestRunReference, source_label: &
         ));
     }
 
-    if reference.platform.trim().is_empty() {
+    if !matches!(reference.platform.as_str(), "android" | "iphone") {
         return Err(anyhow!(
-            "Invalid platform in '{}': field cannot be empty or whitespace. Expected 'android' or 'iphone'.",
+            "Invalid platform '{}' in '{}': expected canonical lowercase 'android' or 'iphone'.",
+            reference.platform,
             source_label
         ));
     }
@@ -442,6 +443,14 @@ fn validate_latest_run_reference(reference: &LatestRunReference, source_label: &
         if !value.is_finite() {
             return Err(anyhow!(
                 "Non-finite metric value for '{}' ({}) in '{}'. All summary metrics must be finite numbers; fix numerical instability or regenerate latest_run.json.",
+                name,
+                value,
+                source_label
+            ));
+        }
+        if !(0.0..=1.0).contains(value) {
+            return Err(anyhow!(
+                "Out-of-range metric value for '{}' ({}) in '{}': expected value within [0.0, 1.0]. Regenerate latest_run.json from a valid training run.",
                 name,
                 value,
                 source_label
@@ -772,6 +781,7 @@ pub fn resolve_warm_start_checkpoint(input: &Path) -> Result<ResolvedWarmStart> 
 }
 #[cfg(test)]
 mod tests {
+    use super::super::types::LatestRunMetricsSummary;
     use super::*;
     use tempfile::tempdir;
 
@@ -1041,8 +1051,6 @@ mod tests {
     // T030: Tests for write_latest_run_reference and read_latest_run_reference
     #[test]
     fn test_write_read_latest_run_reference_round_trip() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
@@ -1099,8 +1107,6 @@ mod tests {
 
     #[test]
     fn test_write_latest_run_reference_rejects_non_finite_metrics() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
@@ -1141,8 +1147,6 @@ mod tests {
 
     #[test]
     fn test_write_latest_run_reference_rejects_infinity_metrics() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
@@ -1179,8 +1183,6 @@ mod tests {
 
     #[test]
     fn test_write_latest_run_reference_validates_epoch_bounds() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
@@ -1230,13 +1232,37 @@ mod tests {
         let invalid_json = r#"{
             "schema_version": 999,
             "platform": "android",
-            "run_id": "2026-12-26_17-13-42"
+            "run_id": "2026-12-26_17-13-42",
+            "started_at": "2026-12-26T17:13:42+07:00",
+            "completed_at": "2026-12-26T17:45:30+07:00",
+            "best_epoch": 45,
+            "epochs_run": 50,
+            "checkpoint_rel_path": "2026-12-26_17-13-42/model_epoch_45.mpk",
+            "metadata_rel_path": "2026-12-26_17-13-42/model_epoch_45.meta.json",
+            "config_snapshot_rel_path": "2026-12-26_17-13-42/config_snapshot.toml",
+            "run_context_rel_path": "2026-12-26_17-13-42/run_context.json",
+            "metrics": {
+                "val_recording_macro_f1": 0.92,
+                "val_recording_balanced_accuracy": 0.91,
+                "val_recording_overall_accuracy": 0.93,
+                "test_recording_macro_f1": 0.90,
+                "test_recording_balanced_accuracy": 0.89,
+                "test_recording_overall_accuracy": 0.91,
+                "test_recording_critical_fp_ripe_rate": 0.05,
+                "test_tap_macro_f1": 0.88,
+                "artifact_size_bytes": 15728640
+            }
         }"#;
 
         fs::write(&latest_run_path, invalid_json).unwrap();
 
-        let result = read_latest_run_reference(&latest_run_path);
-        assert!(result.is_err());
+        let err = read_latest_run_reference(&latest_run_path)
+            .expect_err("Unsupported schema_version must be rejected");
+        assert!(
+            err.to_string().contains("Unsupported schema_version 999"),
+            "Expected schema_version validation error, got: {}",
+            err
+        );
     }
 
     #[test]
@@ -1281,8 +1307,6 @@ mod tests {
 
     #[test]
     fn test_read_latest_run_reference_accepts_ntp_clock_step_back() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
@@ -1324,8 +1348,6 @@ mod tests {
     // T031: Tests for resolve_warm_start_checkpoint
     #[test]
     fn test_resolve_warm_start_checkpoint_from_platform_root_with_latest_run_json() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
         let run_dir = artifact_root.join("2026-12-26_17-13-42");
@@ -1380,8 +1402,6 @@ mod tests {
 
     #[test]
     fn test_resolve_warm_start_checkpoint_direct_latest_run_json_file() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
         let run_dir = artifact_root.join("2026-12-26_17-13-42");
@@ -1486,8 +1506,6 @@ mod tests {
 
     #[test]
     fn test_resolve_warm_start_checkpoint_validates_platform_match_case_insensitive() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
         let run_dir = artifact_root.join("2026-12-26_17-13-42");
@@ -1539,8 +1557,6 @@ mod tests {
 
     #[test]
     fn test_resolve_warm_start_checkpoint_rejects_platform_mismatch() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
         let run_dir = artifact_root.join("2026-12-26_17-13-42");
@@ -1604,8 +1620,6 @@ mod tests {
 
     #[test]
     fn test_resolve_warm_start_checkpoint_rejects_missing_checkpoint_file() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
         let run_dir = artifact_root.join("2026-12-26_17-13-42");
@@ -2017,8 +2031,6 @@ mod tests {
 
     #[test]
     fn test_write_latest_run_reference_non_finite_leaves_existing_file_untouched() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
@@ -2034,7 +2046,7 @@ mod tests {
             metadata_rel_path: "2026-12-26_17-13-42/model_epoch_5.meta.json".to_string(),
             config_snapshot_rel_path: "2026-12-26_17-13-42/config_snapshot.toml".to_string(),
             run_context_rel_path: "2026-12-26_17-13-42/run_context.json".to_string(),
-            metrics: LatestRunMetricsSummary {
+            metrics: crate::training::LatestRunMetricsSummary {
                 val_recording_macro_f1: 0.85,
                 val_recording_balanced_accuracy: 0.84,
                 val_recording_overall_accuracy: 0.86,
@@ -2095,8 +2107,6 @@ mod tests {
 
     #[test]
     fn test_resolve_warm_start_checkpoint_bare_relative_latest_run_in_cwd() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let pid = std::process::id();
         let run_dir_name = format!(".durian_test_bare_run_{}", pid);
         let latest_file_name = format!(".durian_test_bare_latest_{}.json", pid);
@@ -2126,7 +2136,7 @@ mod tests {
             metadata_rel_path: format!("{}/model_epoch_3.meta.json", run_dir_name),
             config_snapshot_rel_path: format!("{}/config_snapshot.toml", run_dir_name),
             run_context_rel_path: format!("{}/run_context.json", run_dir_name),
-            metrics: LatestRunMetricsSummary {
+            metrics: crate::training::LatestRunMetricsSummary {
                 val_recording_macro_f1: 0.85,
                 val_recording_balanced_accuracy: 0.84,
                 val_recording_overall_accuracy: 0.86,
@@ -2152,8 +2162,6 @@ mod tests {
 
     #[test]
     fn test_resolve_warm_start_checkpoint_dotted_stem_and_missing_trained_platform() {
-        use super::super::types::LatestRunMetricsSummary;
-
         let dir = tempdir().unwrap();
 
         // Dotted stem whose <input>.mpk exists must resolve cleanly
@@ -2191,7 +2199,7 @@ mod tests {
             metadata_rel_path: "2026-12-26_17-13-42/model_epoch_1.meta.json".to_string(),
             config_snapshot_rel_path: "2026-12-26_17-13-42/config_snapshot.toml".to_string(),
             run_context_rel_path: "2026-12-26_17-13-42/run_context.json".to_string(),
-            metrics: LatestRunMetricsSummary {
+            metrics: crate::training::LatestRunMetricsSummary {
                 val_recording_macro_f1: 0.85,
                 val_recording_balanced_accuracy: 0.84,
                 val_recording_overall_accuracy: 0.86,
@@ -2208,5 +2216,48 @@ mod tests {
         let err = resolve_warm_start_checkpoint(&root)
             .expect_err("Missing trained_platform field must be rejected");
         assert!(err.to_string().contains("trained_platform"));
+    }
+
+    #[test]
+    fn test_latest_run_reference_rejects_unknown_platform_and_out_of_range_metrics() {
+        let dir = tempdir().unwrap();
+        let valid_ref = LatestRunReference {
+            schema_version: 1,
+            platform: "android".to_string(),
+            run_id: "2026-12-26_17-13-42".to_string(),
+            started_at: "2026-12-26T17:13:42+07:00".to_string(),
+            completed_at: "2026-12-26T17:20:00+07:00".to_string(),
+            best_epoch: 1,
+            epochs_run: 2,
+            checkpoint_rel_path: "2026-12-26_17-13-42/model_epoch_1.mpk".to_string(),
+            metadata_rel_path: "2026-12-26_17-13-42/model_epoch_1.meta.json".to_string(),
+            config_snapshot_rel_path: "2026-12-26_17-13-42/config_snapshot.toml".to_string(),
+            run_context_rel_path: "2026-12-26_17-13-42/run_context.json".to_string(),
+            metrics: crate::training::LatestRunMetricsSummary {
+                val_recording_macro_f1: 0.85,
+                val_recording_balanced_accuracy: 0.84,
+                val_recording_overall_accuracy: 0.86,
+                test_recording_macro_f1: 0.83,
+                test_recording_balanced_accuracy: 0.82,
+                test_recording_overall_accuracy: 0.84,
+                test_recording_critical_fp_ripe_rate: 0.05,
+                test_tap_macro_f1: 0.80,
+                artifact_size_bytes: 1000,
+            },
+        };
+
+        let bad_platform = LatestRunReference {
+            platform: "windows".to_string(),
+            ..valid_ref.clone()
+        };
+        let err = write_latest_run_reference(dir.path(), &bad_platform)
+            .expect_err("Non-canonical platform must be rejected");
+        assert!(err.to_string().contains("Invalid platform"));
+
+        let mut bad_metric = valid_ref;
+        bad_metric.metrics.test_recording_macro_f1 = 1.25;
+        let err = write_latest_run_reference(dir.path(), &bad_metric)
+            .expect_err("Metric > 1.0 must be rejected");
+        assert!(err.to_string().contains("Out-of-range metric value"));
     }
 }

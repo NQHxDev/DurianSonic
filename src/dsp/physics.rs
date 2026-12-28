@@ -36,12 +36,15 @@ pub struct TapFeatures {
 
 /// Extract 4 normalized acoustic physics features from power spectrogram.
 ///
-/// Returns [0.0, 0.0, 0.0, 0.0] if total power <= 1e-10 (silent input).
-/// Otherwise computes:
-/// - Index 0: Peak Resonance Frequency (f_peak) in [80, 1200] Hz, frames 0..64
-/// - Index 1: Spectral Centroid (C_s) normalized by 4000 Hz, frames 0..64
-/// - Index 2: Spectral Roll-off 85% (R_85) normalized by 6000 Hz, frames 0..64
-/// - Index 3: Temporal Decay Slope (beta_decay) via OLS on frames 26..=86
+/// Returns `[0.0, 0.0, 0.0, 0.0]` if the spectrogram is empty, non-finite, or has
+/// `total_power <= 1e-10` (silent input). Otherwise locates `peak_frame` within
+/// `0..40.min(n_frames)` and computes:
+/// - Index 0: Peak Resonance Frequency (`f_peak`) in `[80, 1200]` Hz over energy-weighted
+///   impact frames `peak_frame..(peak_frame + 28).min(n_frames)` (~160 ms)
+/// - Index 1: Spectral Centroid (`C_s`) normalized by 4000 Hz over the same impact window
+/// - Index 2: Spectral Roll-off 85% (`R_85`) normalized by 6000 Hz over the same impact window
+/// - Index 3: Temporal Decay Slope (`beta_decay`) via OLS on `peak_frame..(peak_frame + 32).min(n_frames)`
+///   (~185 ms, returning `0.0` when `n_decay <= 10`)
 ///
 /// # Arguments
 ///
@@ -67,13 +70,28 @@ pub fn extract_physics_features_from_power_spec(
     power_spec: &Array2<f32>,
     cfg: &SpectrogramConfig,
 ) -> [f32; 4] {
-    let total_power: f32 = power_spec.iter().sum();
-    if total_power <= 1e-10 {
+    let n_bins = power_spec.nrows();
+    let n_frames = power_spec.ncols();
+    if n_bins == 0 || n_frames == 0 || cfg.n_fft == 0 {
+        tracing::warn!(
+            "Degenerate power spectrogram ({}x{}, n_fft={}); returning zero physics features",
+            n_bins,
+            n_frames,
+            cfg.n_fft
+        );
         return [0.0, 0.0, 0.0, 0.0];
     }
 
-    let n_bins = power_spec.nrows();
-    let n_frames = power_spec.ncols();
+    let total_power: f32 = power_spec.iter().sum();
+    if !total_power.is_finite() {
+        tracing::warn!(
+            "Non-finite power values encountered in extract_physics_features_from_power_spec; returning zero physics features"
+        );
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    if total_power <= 1e-10 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
 
     let bin_freqs: Vec<f32> = (0..n_bins)
         .map(|i| i as f32 * cfg.sample_rate as f32 / cfg.n_fft as f32)
@@ -93,11 +111,7 @@ pub fn extract_physics_features_from_power_spec(
 
     let search_end = 40.min(n_frames).max(1);
     let peak_frame = (0..search_end)
-        .max_by(|&a, &b| {
-            frame_powers[a]
-                .partial_cmp(&frame_powers[b])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .max_by(|&a, &b| frame_powers[a].total_cmp(&frame_powers[b]))
         .unwrap_or(0);
 
     // Focus spectral integration on the active impact resonance window (peak_frame..peak_frame+28, ~160ms)
@@ -125,30 +139,14 @@ pub fn extract_physics_features_from_power_spec(
         }
     }
 
-    let max_band_power_in_range = bin_freqs
+    let f_peak_norm = bin_freqs
         .iter()
         .enumerate()
         .filter(|(_, &f)| (80.0..=1200.0).contains(&f))
-        .map(|(i, _)| mean_power[i])
-        .fold(0.0f32, f32::max);
-
-    let f_peak_norm = if max_band_power_in_range <= 1e-10 {
-        0.0
-    } else {
-        let f_peak = bin_freqs
-            .iter()
-            .enumerate()
-            .filter(|(_, &f)| (80.0..=1200.0).contains(&f))
-            .max_by(|(i, _), (j, _)| {
-                mean_power[*i]
-                    .partial_cmp(&mean_power[*j])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(_, &f)| f)
-            .unwrap_or(80.0);
-
-        ((f_peak - 80.0) / (1200.0 - 80.0)).clamp(0.0, 1.0)
-    };
+        .max_by(|(i, _), (j, _)| mean_power[*i].total_cmp(&mean_power[*j]))
+        .filter(|(i, _)| mean_power[*i] > 1e-10)
+        .map(|(_, &f_peak)| ((f_peak - 80.0) / (1200.0 - 80.0)).clamp(0.0, 1.0))
+        .unwrap_or(0.0);
 
     let mean_magnitude: Vec<f32> = mean_power.iter().map(|&p| p.sqrt()).collect();
 
@@ -585,5 +583,41 @@ mod tests {
                 val_expected
             );
         }
+    }
+
+    #[test]
+    fn test_extract_physics_handles_empty_nan_zero_nfft_and_edge_bands() {
+        let cfg = SpectrogramConfig::default();
+
+        // Empty spectrogram must not panic
+        let empty = Array2::<f32>::zeros((513, 0));
+        assert_eq!(
+            extract_physics_features_from_power_spec(&empty, &cfg),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
+        // Zero n_fft must not divide by zero
+        let zero_fft_cfg = SpectrogramConfig { n_fft: 0, ..cfg };
+        let spec = Array2::<f32>::ones((513, 16));
+        assert_eq!(
+            extract_physics_features_from_power_spec(&spec, &zero_fft_cfg),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
+        // NaN-contaminated power_spec must return finite zeros, never propagate NaN
+        let mut nan_spec = Array2::<f32>::ones((513, 16));
+        nan_spec[[10, 2]] = f32::NAN;
+        assert_eq!(
+            extract_physics_features_from_power_spec(&nan_spec, &cfg),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
+        // High-frequency (>1200 Hz) energy only + short duration (<= 10 frames): f_peak=0, beta=0
+        let mut hi_spec = Array2::<f32>::zeros((513, 8));
+        hi_spec[[200, 0]] = 10.0; // ~4306 Hz (> 1200 Hz)
+        let feats = extract_physics_features_from_power_spec(&hi_spec, &cfg);
+        assert_eq!(feats[0], 0.0);
+        assert!(feats[1] > 0.5 && feats[1].is_finite());
+        assert_eq!(feats[3], 0.0);
     }
 }

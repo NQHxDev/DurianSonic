@@ -36,14 +36,26 @@ You **MUST** consider the user input before proceeding (if not empty). Recognize
 modifiers, composable unless stated otherwise:
 
 - A behavior id (for example `U3`, or `U3 U4 U5`): run the loop on exactly those
-  behaviors, in the order given, instead of the next pending one.
-- `all` (the default): keep cycling until every behavior is `DONE`, the list is
-  blocked, or an escape hatch fires. Report after each cycle so progress is
-  visible. This is the default because `/speckit.implement` invokes this command
-  with no arguments through the `before_implement` hook, and it must drive every
-  behavior rather than one.
+  behaviors, in the order given, then stop and report. **Exception:** if the
+  user writes a continuation cue such as `continue`, `continue with U32`, or
+  `from U32`, start at that behavior and keep cycling continuously through all
+  remaining `PENDING` behaviors (same as `all`) unless they explicitly limit the
+  scope (for example `only U32` or `next`).
+- `all` (the default): keep cycling continuously in the same turn until every
+  behavior is `DONE`, the list is blocked, or an escape hatch fires. **Do NOT
+  stop, end your turn, print an interim report, or ask the user for confirmation
+  between individual behaviors.** Record each cycle's evidence in `cycle-log.md`,
+  `test-list.md`, and `tasks.md` (and use lightweight live status/progress
+  updates if available), then immediately proceed to Phase 1 for the next
+  `PENDING` behavior. Deliver the final report only once the list is `DONE` or
+  an escape hatch fires. This is the default because `/speckit.implement`
+  invokes this command with no arguments through the `before_implement` hook,
+  and it must drive every behavior rather than one.
+- `milestone`: keep cycling continuously through all `PENDING` behaviors in the
+  current phase / user story / outer acceptance behavior until that milestone is
+  closed and green, then stop and report.
 - `next`: one cycle on the first `PENDING` behavior in list order, then stop and
-  report. Use it to work behavior by behavior.
+  report. Use it only when you explicitly want to work behavior by behavior.
 - `outer`: work the next `PENDING` acceptance behavior. Use this to open the outer
   loop before its units, or to close it once they are green.
 - `resume`: a behavior is stuck in `RED` or `GREEN` from an interrupted session.
@@ -51,7 +63,10 @@ modifiers, composable unless stated otherwise:
 - `tcr`: stricter mode, `test && commit || revert`. Every green commits
   automatically and every red discards the working change. Requires a clean tree
   and a fast suite. Only when explicitly asked.
-- `--no-commit`: run the cycles but leave the changes uncommitted.
+- `--no-commit`: leave all changes uncommitted at the end of the session
+  (default for inner-loop cycles; do not auto-commit per cycle).
+- `--commit-per-cycle`: opt back into committing after every individual cycle.
+  Only when explicitly requested.
 
 With no input, run `all`.
 
@@ -72,10 +87,13 @@ With no input, run `all`.
    tolerances, marking pending, narrowing a test filter, or lowering a threshold.
    If a test is genuinely wrong, that is its own step with a stated reason, taken
    before the implementation change and reported.
-5. **Never commit on red, and never push, merge, or commit to a shared branch.**
-   Commit at green only, one cycle per commit, structural changes separate from
-   behavioral ones. Whether to commit at all follows the repository's convention;
-   ask once if it is unclear.
+5. **Never commit on red, never micro-commit per cycle, and never push, merge,
+   or commit to a shared branch.** Do NOT commit after each individual unit
+   cycle, and NEVER create a separate commit solely to write a commit SHA into
+   `cycle-log.md`. Keep changes batched in the working tree while iterating
+   through cycles, and only commit at green when a complete major phase, user
+   story, or full feature is finished (or when the user explicitly requests a
+   commit), unless `tcr` or `--commit-per-cycle` was explicitly passed.
 6. **Stay inside the feature's scope.** The behaviors on the list, the files
    `plan.md` names. An unrelated bug you notice is reported, not fixed. An
    unrelated refactor is reported, not performed.
@@ -90,6 +108,13 @@ With no input, run `all`.
 9. **When an escape hatch in the playbook fires, stop and report.** A blocked loop
    with clear evidence is a good outcome. Improvising past a blocker is how a green
    suite ends up meaning nothing.
+10. **In `all` mode (the default), never pause between behaviors to ask permission
+    to continue.** Keep the Red → Green → Refactor → Log discipline strictly one
+    behavior at a time internally, then immediately loop back to Phase 1 for the
+    next `PENDING` behavior in the same turn without ending the turn or asking
+    "continue with U<n+1>?". Only stop when all behaviors are `DONE`, a real
+    escape hatch fires, or the user explicitly asked for `next`, `milestone`, or
+    a bounded set of ids.
 
 ## Templates
 
@@ -250,13 +275,15 @@ it to the list as its own behavior.
 "No refactor needed" is a legitimate outcome. Record it as such rather than
 inventing a change to look thorough.
 
-### Phase 6: Record and commit
+### Phase 6: Record progress (batched commits)
 
 Append one entry to `FEATURE_DIR/tdd/cycle-log.md` in the shape given by the test
 list template: the test file and name, the red command and its output, what made it
-green and the resulting suite counts, what the refactor changed, and the commit
-SHA. Any deviation (a split step, a revert, a test-after admission, a pre-existing
-red) goes in the entry's notes. The log is append only: never edit a past entry.
+green and the resulting suite counts, what the refactor changed, and
+`commit: batched` (or the commit SHA only when a milestone commit is actually
+created). Any deviation (a split step, a revert, a test-after admission, a
+pre-existing red) goes in the entry's notes. The log is append only: never edit a
+past entry.
 
 Update the behavior's row in the test list: state `DONE`, and the `test` column
 filled with the test's file and name.
@@ -274,16 +301,25 @@ Then tick the work off in `FEATURE_DIR/tasks.md`, using the map from Phase 0:
   implementation written over freshly test-driven code. Ticking it is what makes
   the handoff safe.
 
-Commit at green, per the playbook's cadence: the test and its implementation
-together, structural refactors as their own commit, message in the repository's
-existing style naming the behavior. Under `tcr`, commit automatically on green and
-revert the working change on red. Under `--no-commit`, leave the tree dirty and say
-so in the report.
+Commit cadence (per the playbook override): **do NOT commit after each
+individual unit cycle**, and **never create a follow-up commit just to record a
+commit SHA in `cycle-log.md`**. Leave completed cycles uncommitted until a full
+major phase, user story, or entire feature is complete and green (or until the
+user asks to commit), then stage code, tests, `cycle-log.md`, `test-list.md`,
+and `tasks.md` together into one cohesive commit. Only commit per cycle if `tcr`
+or `--commit-per-cycle` was explicitly passed. Under `--no-commit`, leave the
+tree dirty at the end of the session and say so in the report.
 
 ### Phase 7: Continue or report
 
-With `all` (the default), return to Phase 1 for the next behavior. With `next` or
-explicit ids, stop when they are done.
+With `all` (the default, or any continuation cue like `continue` / `continue with U32` / `from U32`), **immediately** return to Phase 1 for the next `PENDING` behavior in the same turn. Do **not** end your turn, print a cycle-by-cycle wrap-up, or ask the user whether to continue to the next behavior.
+
+Stop and deliver the report below only when one of these conditions is met:
+
+- Every behavior on the list is `DONE`.
+- An escape hatch fires (blocker, pre-existing red, spec ambiguity/conflict).
+- `milestone` was requested and the current phase / user story / outer acceptance behavior is closed and green.
+- `next` or an explicitly bounded set of ids (e.g. `only U32`, `U3 U4`) was requested and completed.
 
 When an outer-loop behavior's units are all `DONE`, run its acceptance test: that
 is how the outer loop closes. If it is still red with green units, the units are
@@ -293,7 +329,8 @@ the acceptance test to match.
 Report at the end:
 
 1. Behaviors completed this session, each with its red-to-green evidence in one
-   line, plus the commits.
+   line, plus any milestone commit created (or note that changes remain batched
+   uncommitted in the working tree).
 2. The `tasks.md` tasks ticked, by id, and the open tasks that carry no behavior
    marker. Those are the non-behavioral work (scaffolding, configuration, wiring)
    that this loop deliberately left for `/speckit.implement`.

@@ -128,6 +128,19 @@ pub struct DurianMobileNetV4 {
     pub head: AcousticFusionHead,
 }
 
+fn parse_pooling_mode(config: &ModelConfig) -> anyhow::Result<PoolingMode> {
+    match config.pooling_mode.as_str() {
+        "freq_preserve" => Ok(PoolingMode::FreqPreserve {
+            freq_bands: config.freq_bands,
+        }),
+        "global_avg" => Ok(PoolingMode::GlobalAvg),
+        other => anyhow::bail!(
+            "Unsupported pooling_mode '{}'. Expected 'freq_preserve' or 'global_avg'.",
+            other
+        ),
+    }
+}
+
 impl DurianMobileNetV4 {
     pub fn new(
         pooling_mode: PoolingMode,
@@ -150,13 +163,12 @@ impl DurianMobileNetV4 {
     /// Construct a fresh (randomly initialized) model matching `ModelConfig` dimensions
     /// without loading pretrained backbone weights (used e.g. before warm-start checkpoint loading).
     pub fn from_config_random(config: &ModelConfig, device: &Device) -> Self {
-        let pooling_mode = if config.pooling_mode == "freq_preserve" {
-            PoolingMode::FreqPreserve {
-                freq_bands: config.freq_bands,
-            }
-        } else {
-            PoolingMode::GlobalAvg
-        };
+        let pooling_mode = parse_pooling_mode(config).unwrap_or_else(|e| {
+            panic!(
+                "Invalid ModelConfig pooling_mode in from_config_random: {}",
+                e
+            )
+        });
 
         Self::new(
             pooling_mode,
@@ -173,13 +185,7 @@ impl DurianMobileNetV4 {
     /// Never silently falls back to random initialization if pretrained weights are
     /// requested but missing, corrupt, or fail SHA-256 verification.
     pub fn try_from_config(config: &ModelConfig, device: &Device) -> anyhow::Result<Self> {
-        let pooling_mode = if config.pooling_mode == "freq_preserve" {
-            PoolingMode::FreqPreserve {
-                freq_bands: config.freq_bands,
-            }
-        } else {
-            PoolingMode::GlobalAvg
-        };
+        let pooling_mode = parse_pooling_mode(config)?;
 
         if !config.use_pretrained {
             return Ok(Self::new(
@@ -375,40 +381,33 @@ impl DurianMobileNetV4 {
         checkpoint_path: P,
         device: &Device,
     ) -> anyhow::Result<Self> {
-        let checkpoint_path = checkpoint_path.as_ref();
+        let normalized_path = super::checkpoint::normalize_mpk_path(checkpoint_path.as_ref());
 
-        // Verify checkpoint file exists
-        if !checkpoint_path.exists() {
+        if !normalized_path.exists() {
             anyhow::bail!(
                 "Checkpoint file does not exist: {}",
-                checkpoint_path.display()
+                normalized_path.display()
             );
         }
 
-        // Create a temporary model with same architecture to load full checkpoint
-        let temp_model = Self {
-            backbone: self.backbone.clone(),
-            head: self.head.clone(),
-        };
+        // Preserve freshly initialized head while loading full checkpoint into `self`
+        // (avoids cloning the ~2.49M-parameter backbone unnecessarily).
+        let fresh_head = self.head.clone();
+        let full_checkpoint = self.load_mpk(&normalized_path, device).with_context(|| {
+            format!(
+                "Failed to load checkpoint from {}",
+                normalized_path.display()
+            )
+        })?;
 
-        // Load full checkpoint
-        let full_checkpoint = temp_model
-            .load_mpk(checkpoint_path, device)
-            .with_context(|| {
-                format!(
-                    "Failed to load checkpoint from {}",
-                    checkpoint_path.display()
-                )
-            })?;
-
-        // Transfer only backbone weights, keep fresh head
         Ok(Self {
             backbone: full_checkpoint.backbone,
-            head: self.head,
+            head: fresh_head,
         })
     }
 
-    /// Count total trainable parameters.
+    /// Count total model parameters (alias for `num_params_count`; includes frozen backbone
+    /// parameters during Stage 1 fine-tuning).
     pub fn count_trainable_params(&self) -> usize {
         self.num_params_count()
     }
@@ -891,5 +890,35 @@ mod tests {
             result.is_err(),
             "try_from_config must fail instead of silently falling back to random init"
         );
+    }
+
+    #[test]
+    fn test_durian_mobilenetv4_try_from_config_rejects_invalid_pooling_mode() {
+        let device = Device::flex();
+        let config = ModelConfig {
+            use_pretrained: false,
+            pooling_mode: "freq-preserve".to_string(),
+            ..Default::default()
+        };
+
+        let err = DurianMobileNetV4::try_from_config(&config, &device)
+            .expect_err("Unrecognized pooling_mode must return error instead of falling back");
+        assert!(err.to_string().contains("Unsupported pooling_mode"));
+    }
+
+    #[test]
+    fn test_load_backbone_from_checkpoint_accepts_stem_without_extension() {
+        let device = Device::flex();
+        let dir = tempdir().unwrap();
+        let stem = dir.path().join("source_model");
+
+        let source = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 32, 3, 0.0, &device);
+        source.save_mpk(&stem).unwrap();
+
+        let target = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 32, 3, 0.0, &device);
+        let transferred = target
+            .load_backbone_from_checkpoint(&stem, &device)
+            .expect("Stem without .mpk extension must normalize and load");
+        assert_eq!(transferred.num_params_count(), source.num_params_count());
     }
 }

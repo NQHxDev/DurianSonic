@@ -94,8 +94,20 @@ impl MobileNetV4Backbone {
             return Err(format!("Manifest file not found: {}", manifest_path.display()).into());
         }
 
-        let manifest_json = fs::read_to_string(manifest_path)?;
-        let manifest: PretrainedManifest = serde_json::from_str(&manifest_json)?;
+        let manifest_json = fs::read_to_string(manifest_path).map_err(|e| {
+            format!(
+                "Failed to read pretrained manifest '{}': {}",
+                manifest_path.display(),
+                e
+            )
+        })?;
+        let manifest: PretrainedManifest = serde_json::from_str(&manifest_json).map_err(|e| {
+            format!(
+                "Failed to parse pretrained manifest '{}': {}",
+                manifest_path.display(),
+                e
+            )
+        })?;
 
         if manifest.format_version != "1" {
             return Err(format!(
@@ -290,19 +302,31 @@ impl MobileNetV4Backbone {
         let tmp_package = atomic_temp_path(output_package, "burnpack");
         let tmp_manifest = atomic_temp_path(output_manifest, "manifest");
 
+        let cleanup_tmp = |path: &std::path::Path| {
+            if let Err(rm_err) = fs::remove_file(path) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "Failed to remove temporary pretrained artifact '{}': {}",
+                        path.display(),
+                        rm_err
+                    );
+                }
+            }
+        };
+
         // Write .burnpack to temp file first so failures never leave partial outputs.
         let mut out_store = BurnpackStore::from_file(&tmp_package)
             .auto_extension(false)
             .overwrite(true);
         if let Err(e) = backbone.save_into(&mut out_store) {
-            let _ = fs::remove_file(&tmp_package);
+            cleanup_tmp(&tmp_package);
             anyhow::bail!("Failed to serialize .burnpack: {:?}", e);
         }
 
         let package_sha256 = match crate::dataset::compute_file_sha256(&tmp_package) {
             Ok(hash) => hash,
             Err(e) => {
-                let _ = fs::remove_file(&tmp_package);
+                cleanup_tmp(&tmp_package);
                 return Err(e.context("Failed to compute SHA-256 of generated .burnpack"));
             }
         };
@@ -333,20 +357,20 @@ impl MobileNetV4Backbone {
         let manifest_json = match serde_json::to_string_pretty(&manifest) {
             Ok(json) => json,
             Err(e) => {
-                let _ = fs::remove_file(&tmp_package);
+                cleanup_tmp(&tmp_package);
                 return Err(anyhow::Error::from(e).context("Failed to serialize manifest JSON"));
             }
         };
 
         if let Err(e) = fs::write(&tmp_manifest, manifest_json) {
-            let _ = fs::remove_file(&tmp_package);
-            let _ = fs::remove_file(&tmp_manifest);
+            cleanup_tmp(&tmp_package);
+            cleanup_tmp(&tmp_manifest);
             return Err(anyhow::Error::from(e).context("Failed to write temporary manifest"));
         }
 
         if let Err(e) = fs::rename(&tmp_package, output_package) {
-            let _ = fs::remove_file(&tmp_package);
-            let _ = fs::remove_file(&tmp_manifest);
+            cleanup_tmp(&tmp_package);
+            cleanup_tmp(&tmp_manifest);
             return Err(anyhow::Error::from(e).context(format!(
                 "Failed to move .burnpack into place at {}",
                 output_package.display()
@@ -354,10 +378,17 @@ impl MobileNetV4Backbone {
         }
 
         if let Err(e) = fs::rename(&tmp_manifest, output_manifest) {
-            let _ = fs::remove_file(&tmp_manifest);
+            cleanup_tmp(&tmp_manifest);
+            tracing::error!(
+                "Partial pretrained update: '{}' was written, but moving manifest '{}' failed: {}",
+                output_package.display(),
+                output_manifest.display(),
+                e
+            );
             return Err(anyhow::Error::from(e).context(format!(
-                "Failed to move .manifest.json into place at {}",
-                output_manifest.display()
+                "Failed to move .manifest.json into place at '{}' (NOTE: '{}' was already updated; re-run prepare-backbone with --force to restore a consistent pair)",
+                output_manifest.display(),
+                output_package.display()
             )));
         }
 
@@ -387,8 +418,6 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use tempfile::tempdir;
-
-    // T018: TDD Red - Tests for pretrained weight loader with strict validation
 
     #[test]
     fn test_pretrained_manifest_load_and_validate() {

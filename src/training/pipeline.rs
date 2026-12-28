@@ -5,7 +5,7 @@ use super::run_dir::{
     format_local_rfc3339, normalize_path_slashes, platform_slug, resolve_warm_start_checkpoint,
     write_file_atomic, write_latest_run_reference, write_run_initialization_artifacts,
 };
-use super::trainer::train_model_on_splits_internal;
+use super::trainer::{train_model_on_splits_internal, SplitTrainingParams};
 use super::types::{
     DataSplits, LatestRunMetricsSummary, LatestRunReference, RunInvocationContext, RunOutputMode,
     TrainingOptions, TrainingOutcome,
@@ -115,8 +115,9 @@ pub fn verify_cross_platform_anti_leakage(
 /// # Arguments
 /// - `config`: Configuration with DSP, dataset, training, and model parameters
 /// - `platform`: Target platform (iPhone or Android)
-/// - `output_path`: Path stem for saving .mpk checkpoint (e.g., "artifacts/durian_iphone")
-/// - `device`: Backend device for training
+/// - `output_path`: Destination run directory where snapshots, checkpoints, metadata, and reports are written
+/// - `device`: Autodiff-enabled backend device for training (e.g., `Device::flex().autodiff()`)
+/// - `options`: `TrainingOptions` controlling warm-start, target-eval exclusion, and run tracking
 ///
 /// # Returns
 /// `TrainingOutcome` with platform, class weights, best epoch, artifact path/size, and test evaluation
@@ -132,8 +133,8 @@ pub fn verify_cross_platform_anti_leakage(
 ///
 /// let config = Config::default();
 /// let platform = PlatformTarget::Iphone;
-/// let output = Path::new("artifacts/durian_iphone");
-/// let device = Device::flex();
+/// let output = Path::new("artifacts/durian_iphone/2026-12-28_10-00-00");
+/// let device = Device::flex().autodiff();
 /// let options = TrainingOptions::default();
 ///
 /// let outcome = run_platform_training(
@@ -175,6 +176,22 @@ pub fn run_platform_training(
     } else {
         None
     };
+
+    // Validate resolved_run invariants before creating directories or writing snapshots
+    if let Some(ref resolved) = options.resolved_run {
+        anyhow::ensure!(
+            resolved.run_dir == output_path,
+            "ResolvedRunDir.run_dir ('{}') does not match output_path ('{}')",
+            resolved.run_dir.display(),
+            output_path.display()
+        );
+        if resolved.output_mode == RunOutputMode::DefaultTimestamped {
+            anyhow::ensure!(
+                resolved.run_id.is_some() && resolved.artifact_root.is_some(),
+                "Invalid ResolvedRunDir: DefaultTimestamped mode requires both run_id and artifact_root"
+            );
+        }
+    }
 
     // Ensure run directory exists before dataset loading and announce destination (FR-004)
     std::fs::create_dir_all(output_path).with_context(|| {
@@ -592,16 +609,20 @@ pub fn run_platform_training(
         val: &val_samples,
         test: &test_samples,
     };
+    let has_pretrained_backbone = config.model.use_pretrained || resolved_warm_start.is_some();
     let mut outcome = train_model_on_splits_internal(
         model,
-        &splits,
-        &norm_stats,
-        &class_weights,
-        config,
-        output_path,
-        device,
-        platform,
-        false,
+        &SplitTrainingParams {
+            splits: &splits,
+            norm_stats: &norm_stats,
+            class_weights: &class_weights,
+            config,
+            checkpoint_dir: output_path,
+            device,
+            platform,
+            export_reports: false,
+            has_pretrained_backbone,
+        },
     )?;
 
     // Enrich outcome with cross-platform transfer metadata
@@ -633,15 +654,19 @@ pub fn run_platform_training(
     let meta_path = outcome.artifact_path.with_extension("meta.json");
     let metadata = crate::model::ModelBundleMetadata {
         schema_version: 2,
-        architecture: "MobileNetV4-Conv-Small".to_string(),
-        input_channels: 3,
-        input_height: 128,
-        input_width: 128,
-        num_classes: 3,
+        architecture: config.model.architecture.clone(),
+        input_channels: config.model.input_channels,
+        input_height: config.model.input_height,
+        input_width: config.model.input_width,
+        num_classes: config.model.num_classes,
         pooling_mode: config.model.pooling_mode.clone(),
-        freq_bands: Some(config.model.freq_bands),
+        freq_bands: if config.model.pooling_mode == "freq_preserve" {
+            Some(config.model.freq_bands)
+        } else {
+            None
+        },
         head_proj_dim: config.model.head_proj_dim,
-        physics_features_dim: 4,
+        physics_features_dim: config.model.physics_features_dim,
         num_parameters: model_num_parameters,
         artifact_size_bytes: outcome.artifact_size_bytes,
         channel_norm_mean: [norm_stats.mean[0], norm_stats.mean[1], norm_stats.mean[2]],
@@ -671,8 +696,13 @@ pub fn run_platform_training(
     // Atomically update latest_run.json strictly on completed default timestamped runs (FR-009)
     if let Some(ref resolved) = options.resolved_run {
         if resolved.output_mode == RunOutputMode::DefaultTimestamped {
-            if let (Some(ref completed_run_id), Some(ref artifact_root)) =
-                (&resolved.run_id, &resolved.artifact_root)
+            let (completed_run_id, artifact_root) =
+                match (&resolved.run_id, &resolved.artifact_root) {
+                    (Some(id), Some(root)) => (id, root),
+                    _ => anyhow::bail!(
+                        "Invalid ResolvedRunDir: DefaultTimestamped mode requires both run_id and artifact_root to update latest_run.json"
+                    ),
+                };
             {
                 let checkpoint_name = outcome
                     .artifact_path
@@ -798,9 +828,7 @@ mod tests {
             )
             .unwrap();
 
-            // Create a minimal synthetic audio file (silent 1-second WAV)
-            // This is a placeholder - in real tests we'd use actual audio
-            // For this test, we verify the pipeline structure, not audio processing
+            // Create a minimal synthetic per-fruit 1-second sine-wave WAV file
             let audio_path = audio_dir.join(format!("audio_{:03}.wav", fruit_id));
 
             // Create a minimal valid WAV file (44 bytes header + 22050 samples * 2 bytes)
@@ -1474,5 +1502,333 @@ mod tests {
             "Unexpected error: {}",
             err
         );
+    }
+
+    fn create_synthetic_unripe_platform_dataset(
+        data_dir: &Path,
+        platform: PlatformTarget,
+        fruit_id_offset: u32,
+    ) {
+        use std::fs;
+        use std::io::Write;
+
+        let audio_dir = platform.audio_subdir(data_dir);
+        let csv_path = platform.metadata_csv_path(data_dir);
+        fs::create_dir_all(&audio_dir).expect("Failed to create audio dir");
+
+        let mut csv_file = fs::File::create(&csv_path).expect("Failed to create metadata CSV");
+        writeln!(
+            csv_file,
+            "sample_num,fruit_id,ripeness,filename,original_filename,file_size_bytes,file_date"
+        )
+        .unwrap();
+
+        // All-Unripe recordings extract 1x canonical window per tap (zero unseeded waveform
+        // oversampling), making pre-Epoch-1 ChannelNormStats and seeded training deterministic.
+        for idx in 1..=9u32 {
+            let fruit_id = fruit_id_offset + idx;
+            let filename = format!("audio_{:03}.wav", fruit_id);
+            writeln!(
+                csv_file,
+                "{},{},Unripe,{},{},{},2026-12-26",
+                idx, fruit_id, filename, filename, 44144
+            )
+            .unwrap();
+
+            let audio_path = audio_dir.join(&filename);
+            let mut wav_data = Vec::with_capacity(44144);
+            wav_data.extend_from_slice(b"RIFF");
+            wav_data.extend_from_slice(&(36u32 + 22050 * 2).to_le_bytes());
+            wav_data.extend_from_slice(b"WAVE");
+            wav_data.extend_from_slice(b"fmt ");
+            wav_data.extend_from_slice(&16u32.to_le_bytes());
+            wav_data.extend_from_slice(&1u16.to_le_bytes());
+            wav_data.extend_from_slice(&1u16.to_le_bytes());
+            wav_data.extend_from_slice(&22050u32.to_le_bytes());
+            wav_data.extend_from_slice(&44100u32.to_le_bytes());
+            wav_data.extend_from_slice(&2u16.to_le_bytes());
+            wav_data.extend_from_slice(&16u16.to_le_bytes());
+            wav_data.extend_from_slice(b"data");
+            wav_data.extend_from_slice(&(22050u32 * 2).to_le_bytes());
+
+            let frequency = 380.0 + (fruit_id as f32 * 7.0);
+            for i in 0..22050 {
+                let t = i as f32 / 22050.0;
+                let sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * 0.15;
+                wav_data.extend_from_slice(&((sample * 32767.0) as i16).to_le_bytes());
+            }
+            fs::write(&audio_path, wav_data).expect("Failed to write synthetic WAV");
+        }
+    }
+
+    static PIPELINE_SEED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_run_platform_training_propagates_enable_augmentation_across_workflows() {
+        use approx::assert_relative_eq;
+        use std::fs;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let data_dir = temp_dir.path().join("data");
+
+        create_synthetic_unripe_platform_dataset(&data_dir, PlatformTarget::Iphone, 0);
+
+        let mut config_enabled = make_fast_test_config(&data_dir);
+        config_enabled.training.enable_augmentation = true;
+        config_enabled.training.epochs = 1;
+        config_enabled.training.batch_size = 3;
+
+        let output_enabled = temp_dir.path().join("iphone_enabled");
+        let outcome_enabled = {
+            let _guard = PIPELINE_SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            device.seed(401);
+            run_platform_training(
+                &config_enabled,
+                PlatformTarget::Iphone,
+                &output_enabled,
+                &device,
+                &TrainingOptions::default(),
+            )
+            .expect("iPhone training with augmentation enabled should succeed")
+        };
+
+        let mut config_disabled = config_enabled.clone();
+        config_disabled.training.enable_augmentation = false;
+
+        let output_disabled = temp_dir.path().join("iphone_disabled");
+        let outcome_disabled = {
+            let _guard = PIPELINE_SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            device.seed(401);
+            run_platform_training(
+                &config_disabled,
+                PlatformTarget::Iphone,
+                &output_disabled,
+                &device,
+                &TrainingOptions::default(),
+            )
+            .expect("iPhone training with augmentation disabled should succeed")
+        };
+
+        assert_eq!(outcome_enabled.platform, PlatformTarget::Iphone);
+        assert_eq!(outcome_disabled.platform, PlatformTarget::Iphone);
+        assert!(
+            (outcome_enabled.epoch_history[0].train_loss
+                - outcome_disabled.epoch_history[0].train_loss)
+                .abs()
+                > 1e-6,
+            "Enabling augmentation must alter training loss on identical seeded runs"
+        );
+
+        // Verify persisted toggle in config_snapshot.toml, metrics.json, and evaluation_report.md
+        for (dir, expected_flag, expected_md_label, best_epoch) in [
+            (
+                &output_enabled,
+                true,
+                "`enabled (on-device)`",
+                outcome_enabled.best_epoch,
+            ),
+            (
+                &output_disabled,
+                false,
+                "`disabled`",
+                outcome_disabled.best_epoch,
+            ),
+        ] {
+            let snap = crate::config::Config::from_file(dir.join("config_snapshot.toml")).unwrap();
+            assert_eq!(snap.training.enable_augmentation, expected_flag);
+            let metrics: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(dir.join("metrics.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                metrics["hyperparameters"]["training"]["enable_augmentation"],
+                expected_flag
+            );
+            let md = fs::read_to_string(dir.join("evaluation_report.md")).unwrap();
+            assert!(md.contains("On-the-Fly Spectrogram Augmentation"));
+            assert!(md.contains(expected_md_label));
+            assert!(dir
+                .join(format!("model_epoch_{}.meta.json", best_epoch))
+                .exists());
+        }
+
+        // Pre-Epoch-1 ChannelNormStats come from unaugmented Train only, so they must match <= 1e-6
+        let meta_on: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(output_enabled.join(format!(
+                "model_epoch_{}.meta.json",
+                outcome_enabled.best_epoch
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+        let meta_off: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(output_disabled.join(format!(
+                "model_epoch_{}.meta.json",
+                outcome_disabled.best_epoch
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+        for key in ["channel_norm_mean", "channel_norm_std"] {
+            let on = meta_on[key].as_array().expect("3-element array");
+            let off = meta_off[key].as_array().expect("3-element array");
+            assert_eq!(on.len(), 3);
+            assert_eq!(off.len(), 3);
+            for c in 0..3 {
+                let a = on[c].as_f64().unwrap();
+                let b = off[c].as_f64().unwrap();
+                assert!(a.is_finite());
+                assert_relative_eq!(a, b, epsilon = 1e-6);
+            }
+        }
+        for c in 0..3 {
+            assert!(meta_on["channel_norm_std"][c].as_f64().unwrap() >= 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_run_platform_training_android_and_warm_start_preserve_enable_augmentation() {
+        use std::fs;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let data_dir = temp_dir.path().join("data");
+        create_synthetic_platform_dataset(&data_dir, PlatformTarget::Iphone, 0);
+        create_synthetic_platform_dataset(&data_dir, PlatformTarget::Android, 100);
+
+        let mut config_android = make_fast_test_config(&data_dir);
+        config_android.training.enable_augmentation = true;
+        config_android.training.epochs = 1;
+
+        let output_android = temp_dir.path().join("android_enabled");
+        let outcome_android = {
+            let _guard = PIPELINE_SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            device.seed(402);
+            run_platform_training(
+                &config_android,
+                PlatformTarget::Android,
+                &output_android,
+                &device,
+                &TrainingOptions::default(),
+            )
+            .expect("Android training should succeed")
+        };
+        assert_eq!(outcome_android.platform, PlatformTarget::Android);
+        assert!(outcome_android
+            .test_evaluation
+            .tap_level
+            .macro_f1
+            .is_finite());
+
+        let output_warmstart = temp_dir.path().join("iphone_warmstart");
+        let options_warmstart = TrainingOptions {
+            warm_start_checkpoint: Some(outcome_android.artifact_path.clone()),
+            ..TrainingOptions::default()
+        };
+        let mut config_warmstart = make_fast_test_config(&data_dir);
+        config_warmstart.training.enable_augmentation = false;
+        config_warmstart.training.epochs = 1;
+
+        let outcome_warmstart = {
+            let _guard = PIPELINE_SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            device.seed(403);
+            run_platform_training(
+                &config_warmstart,
+                PlatformTarget::Iphone,
+                &output_warmstart,
+                &device,
+                &options_warmstart,
+            )
+            .expect("Warm-start training should succeed")
+        };
+
+        assert_eq!(outcome_warmstart.init_mode, "cross_platform_warm_start");
+        assert!(outcome_warmstart
+            .val_evaluation
+            .tap_level
+            .macro_f1
+            .is_finite());
+
+        for (dir, expected_flag) in [(&output_android, true), (&output_warmstart, false)] {
+            let snap = crate::config::Config::from_file(dir.join("config_snapshot.toml")).unwrap();
+            assert_eq!(snap.training.enable_augmentation, expected_flag);
+            let metrics: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(dir.join("metrics.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                metrics["hyperparameters"]["training"]["enable_augmentation"],
+                expected_flag
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_platform_training_exclude_target_eval_preserves_enable_augmentation() {
+        use std::fs;
+        use tempfile::tempdir;
+
+        let device = Device::flex().autodiff();
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let overlap_data_dir = temp_dir.path().join("data_overlap");
+        create_synthetic_platform_dataset(&overlap_data_dir, PlatformTarget::Iphone, 0);
+        create_synthetic_platform_dataset(&overlap_data_dir, PlatformTarget::Android, 1);
+
+        let output_exclude = temp_dir.path().join("android_exclude_iphone");
+        let options_exclude = TrainingOptions {
+            exclude_target_eval_platform: Some(PlatformTarget::Iphone),
+            ..TrainingOptions::default()
+        };
+
+        let mut config_exclude = make_fast_test_config(&overlap_data_dir);
+        config_exclude.training.enable_augmentation = true;
+        config_exclude.training.epochs = 1;
+
+        let outcome_exclude = {
+            let _guard = PIPELINE_SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            device.seed(404);
+            run_platform_training(
+                &config_exclude,
+                PlatformTarget::Android,
+                &output_exclude,
+                &device,
+                &options_exclude,
+            )
+            .expect("Exclude-target-eval training should succeed")
+        };
+
+        assert!(outcome_exclude.epochs_run >= 1);
+        let snap_exclude =
+            crate::config::Config::from_file(output_exclude.join("config_snapshot.toml")).unwrap();
+        assert!(snap_exclude.training.enable_augmentation);
+        let metrics: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(output_exclude.join("metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            metrics["hyperparameters"]["training"]["enable_augmentation"],
+            true
+        );
+        assert!(
+            !outcome_exclude.excluded_fruit_ids.is_empty(),
+            "Overlapping target Val/Test fruit IDs must actually be excluded from source Train"
+        );
+        for excluded_id in &outcome_exclude.excluded_fruit_ids {
+            assert!(
+                !outcome_exclude.train_fruit_ids.contains(excluded_id),
+                "Excluded fruit {} must not remain in train_fruit_ids",
+                excluded_id
+            );
+        }
+        assert!(outcome_exclude
+            .val_evaluation
+            .tap_level
+            .macro_f1
+            .is_finite());
+        assert!(outcome_exclude
+            .test_evaluation
+            .tap_level
+            .macro_f1
+            .is_finite());
     }
 }

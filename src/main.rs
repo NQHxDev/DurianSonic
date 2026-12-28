@@ -62,6 +62,14 @@ enum Commands {
         /// Target platform ("iphone" or "android") whose Val/Test fruits to exclude from source Train split
         #[arg(long)]
         exclude_target_eval: Option<String>,
+
+        /// Disable on-the-fly spectrogram augmentation for this training run
+        #[arg(long, conflicts_with = "augment")]
+        no_augment: bool,
+
+        /// Force-enable on-the-fly spectrogram augmentation for this training run
+        #[arg(long, conflicts_with = "no_augment")]
+        augment: bool,
     },
     /// Prepare pretrained MobileNetV4 backbone from safetensors
     PrepareBackbone {
@@ -101,12 +109,18 @@ fn print_confusion_matrix(cm: &[[usize; 3]; 3]) {
 
 fn main() -> Result<()> {
     // Initialize tracing subscriber for logging (filter out noisy third-party symphonia logs)
+    let env_filter = match std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV) {
+        Ok(_) => tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|e| {
+            eprintln!(
+                "Warning: Invalid RUST_LOG directive ({}); falling back to default log filter",
+                e
+            );
+            tracing_subscriber::EnvFilter::new("durian_sonic=info,symphonia=error,warn")
+        }),
+        Err(_) => tracing_subscriber::EnvFilter::new("durian_sonic=info,symphonia=error,warn"),
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("durian_sonic=info,symphonia=error,warn")
-            }),
-        )
+        .with_env_filter(env_filter)
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
@@ -125,16 +139,20 @@ fn main() -> Result<()> {
             device,
             warm_start,
             exclude_target_eval,
+            no_augment,
+            augment,
         }) => {
-            train_command(
-                platform,
-                config,
-                data_dir,
-                output,
-                device,
+            let augment_override = augment_override_from_flags(augment, no_augment);
+            train_command(TrainCommandArgs {
+                platform_str: platform,
+                config_path: config,
+                data_dir_override: data_dir,
+                output_override: output,
+                device_str: device,
                 warm_start,
                 exclude_target_eval,
-            )?;
+                augment_override,
+            })?;
         }
         Some(Commands::PrepareBackbone {
             input,
@@ -154,35 +172,36 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn verify_dataset_command(data_dir_override: Option<PathBuf>, config_path: PathBuf) -> Result<()> {
-    // Load configuration
+fn load_config_with_data_dir(
+    config_path: &Path,
+    data_dir_override: Option<PathBuf>,
+) -> Result<Config> {
     if !config_path.exists() {
-        eprintln!(
-            "Error: Configuration file does not exist: {}",
+        anyhow::bail!(
+            "Configuration file does not exist: {}",
             config_path.display()
         );
-        std::process::exit(1);
     }
 
-    let mut config = match Config::from_file(&config_path) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!(
-                "Error: Failed to load or validate configuration file '{}': {}",
-                config_path.display(),
-                e
-            );
-            std::process::exit(1);
-        }
-    };
+    let mut config = Config::from_file(config_path).with_context(|| {
+        format!(
+            "Failed to load or validate configuration file '{}'",
+            config_path.display()
+        )
+    })?;
 
-    // Override data_dir if provided
     if let Some(override_dir) = data_dir_override {
         config.dataset.data_dir = override_dir
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid data directory path"))?
             .to_string();
     }
+
+    Ok(config)
+}
+
+fn verify_dataset_command(data_dir_override: Option<PathBuf>, config_path: PathBuf) -> Result<()> {
+    let config = load_config_with_data_dir(&config_path, data_dir_override)?;
 
     let data_dir = PathBuf::from(&config.dataset.data_dir);
 
@@ -301,8 +320,7 @@ fn verify_dataset_command(data_dir_override: Option<PathBuf>, config_path: PathB
         {
             println!("  Status: PASS - Zero fruit_id & physical _T tag leakage across splits\n");
         } else {
-            eprintln!("  Status: FAIL - Physical fruit leakage detected!\n");
-            std::process::exit(1);
+            anyhow::bail!("Physical fruit leakage detected across dataset splits!");
         }
 
         println!();
@@ -334,26 +352,45 @@ fn format_run_directory_banner(run_dir: &Path, mode: RunOutputMode) -> String {
     format!("Run Directory: {} ({})", run_dir.display(), mode_label)
 }
 
-fn select_compute_device(device_str: &str) -> Result<(burn::tensor::Device, &'static str, String)> {
+fn resolve_enable_augmentation(config_value: bool, augment_override: Option<bool>) -> bool {
+    augment_override.unwrap_or(config_value)
+}
+
+// clap `conflicts_with` guarantees `augment && no_augment` never reaches here
+fn augment_override_from_flags(augment: bool, no_augment: bool) -> Option<bool> {
+    match (augment, no_augment) {
+        (true, _) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+    }
+}
+
+fn select_compute_device_with_probe<F>(
+    device_str: &str,
+    is_ci: bool,
+    probe_gpu: F,
+) -> Result<(burn::tensor::Device, &'static str, String)>
+where
+    F: FnOnce() -> std::result::Result<burn::tensor::Device, String>,
+{
     match device_str.to_lowercase().as_str() {
         "cpu" => Ok((
             burn::tensor::Device::flex().autodiff(),
             "cpu (forced)",
             "Device: CPU (forced)".to_string(),
         )),
-        "gpu" => match burn::tensor::Device::wgpu_options().init() {
+        "gpu" => match probe_gpu() {
             Ok(gpu_device) => Ok((
                 gpu_device.autodiff(),
                 "gpu (forced)",
                 "Device: GPU (forced) - initialized successfully".to_string(),
             )),
             Err(e) => anyhow::bail!(
-                "Failed to initialize GPU device: {:?}. GPU was forced but not available; use --device cpu or --device auto instead.",
+                "Failed to initialize GPU device: {}. GPU was forced but not available; use --device cpu or --device auto instead.",
                 e
             ),
         },
         "auto" => {
-            let is_ci = std::env::var("CI").is_ok() || std::env::var("GITHUB_ACTIONS").is_ok();
             if is_ci {
                 Ok((
                     burn::tensor::Device::flex().autodiff(),
@@ -361,17 +398,20 @@ fn select_compute_device(device_str: &str) -> Result<(burn::tensor::Device, &'st
                     "Device: CPU (CI environment detected, skipping GPU probe)".to_string(),
                 ))
             } else {
-                match burn::tensor::Device::wgpu_options().init() {
+                match probe_gpu() {
                     Ok(gpu_device) => Ok((
                         gpu_device.autodiff(),
                         "gpu (auto)",
                         "Device: GPU (auto-detected Metal/Vulkan/DX12)".to_string(),
                     )),
-                    Err(_) => Ok((
-                        burn::tensor::Device::flex().autodiff(),
-                        "cpu (auto-fallback)",
-                        "Device: CPU (auto-fallback, no GPU available)".to_string(),
-                    )),
+                    Err(e) => {
+                        tracing::warn!("GPU initialization failed ({}); falling back to CPU", e);
+                        Ok((
+                            burn::tensor::Device::flex().autodiff(),
+                            "cpu (auto-fallback)",
+                            "Device: CPU (auto-fallback, no GPU available)".to_string(),
+                        ))
+                    }
                 }
             }
         }
@@ -380,6 +420,15 @@ fn select_compute_device(device_str: &str) -> Result<(burn::tensor::Device, &'st
             device_str
         ),
     }
+}
+
+fn select_compute_device(device_str: &str) -> Result<(burn::tensor::Device, &'static str, String)> {
+    let is_ci = std::env::var("CI").is_ok() || std::env::var("GITHUB_ACTIONS").is_ok();
+    select_compute_device_with_probe(device_str, is_ci, || {
+        burn::tensor::Device::wgpu_options()
+            .init()
+            .map_err(|e| format!("{:?}", e))
+    })
 }
 
 struct ValidatedTrainSetup {
@@ -439,7 +488,7 @@ fn validate_and_prepare_train_setup(
     })
 }
 
-fn train_command(
+struct TrainCommandArgs {
     platform_str: String,
     config_path: PathBuf,
     data_dir_override: Option<PathBuf>,
@@ -447,51 +496,35 @@ fn train_command(
     device_str: String,
     warm_start: Option<PathBuf>,
     exclude_target_eval: Option<String>,
-) -> Result<()> {
-    // Load configuration
-    if !config_path.exists() {
-        eprintln!(
-            "Error: Configuration file does not exist: {}",
-            config_path.display()
-        );
-        std::process::exit(1);
-    }
+    augment_override: Option<bool>,
+}
 
-    let mut config = match Config::from_file(&config_path) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!(
-                "Error: Failed to load or validate configuration file '{}': {}",
-                config_path.display(),
-                e
-            );
-            std::process::exit(1);
-        }
-    };
+fn train_command(args: TrainCommandArgs) -> Result<()> {
+    let TrainCommandArgs {
+        platform_str,
+        config_path,
+        data_dir_override,
+        output_override,
+        device_str,
+        warm_start,
+        exclude_target_eval,
+        augment_override,
+    } = args;
 
-    // Override data_dir if provided
-    if let Some(override_dir) = data_dir_override {
-        config.dataset.data_dir = override_dir
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("Invalid data directory path"))?
-            .to_string();
-    }
+    let mut config = load_config_with_data_dir(&config_path, data_dir_override)?;
+
+    config.training.enable_augmentation =
+        resolve_enable_augmentation(config.training.enable_augmentation, augment_override);
 
     // Validate flags, warm-start, and compute device BEFORE creating run directory
-    let setup = match validate_and_prepare_train_setup(
+    let setup = validate_and_prepare_train_setup(
         &platform_str,
         exclude_target_eval.as_deref(),
         warm_start.as_deref(),
         &device_str,
         None,
         output_override.as_deref(),
-    ) {
-        Ok(setup) => setup,
-        Err(e) => {
-            eprintln!("Error: {:#}", e);
-            std::process::exit(1);
-        }
-    };
+    )?;
 
     let platform = setup.platform;
     let output_path = setup.resolved_run.run_dir.clone();
@@ -527,6 +560,10 @@ fn train_command(
             println!("{}", ref_msg);
         }
     }
+
+    let augmentation_banner = config.training.augmentation_status_banner();
+    tracing::info!("{}", augmentation_banner);
+    println!("{}", augmentation_banner);
     println!();
 
     let options = TrainingOptions {
@@ -694,6 +731,11 @@ fn prepare_backbone_command(
                 return Ok(());
             }
             Err(e) => {
+                tracing::warn!(
+                    "Existing pretrained package '{}' failed validation ({}); proceeding with conversion",
+                    burnpack_path.display(),
+                    e
+                );
                 println!("WARN: Existing package failed validation: {}", e);
                 println!("Proceeding with conversion...\n");
             }
@@ -702,11 +744,7 @@ fn prepare_backbone_command(
 
     // 2. Verify input file exists before conversion
     if !input.is_file() {
-        eprintln!(
-            "Error: Input safetensors file not found: {}",
-            input.display()
-        );
-        std::process::exit(1);
+        anyhow::bail!("Input safetensors file not found: {}", input.display());
     }
 
     // 3. Create output directory if needed
@@ -738,12 +776,21 @@ fn prepare_backbone_command(
     println!("  - Backbone parameters: {}", manifest.num_parameters);
     println!("  - Package SHA-256: {}", manifest.package_sha256);
 
-    if let Ok(metadata) = fs::metadata(&burnpack_path) {
-        println!(
-            "  - Burnpack size: {} bytes ({:.2} MB)",
-            metadata.len(),
-            metadata.len() as f64 / 1_000_000.0
-        );
+    match fs::metadata(&burnpack_path) {
+        Ok(metadata) => {
+            println!(
+                "  - Burnpack size: {} bytes ({:.2} MB)",
+                metadata.len(),
+                metadata.len() as f64 / 1_000_000.0
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Prepared burnpack at '{}' but failed to read file metadata: {}",
+                burnpack_path.display(),
+                e
+            );
+        }
     }
 
     Ok(())
@@ -1137,5 +1184,191 @@ mod tests {
         );
         assert!(err_device.is_err(), "Invalid --device must fail fast");
         assert_eq!(std::fs::read_dir(&artifact_root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_cli_train_augmentation_flags_parsing_and_conflict_rejection() {
+        // Default: neither --no-augment nor --augment set (inherits TOML config)
+        let cli_default =
+            Cli::try_parse_from(["durian-sonic", "train", "--platform", "android"]).unwrap();
+        match cli_default.command {
+            Some(Commands::Train {
+                no_augment,
+                augment,
+                ..
+            }) => {
+                assert!(!no_augment);
+                assert!(!augment);
+            }
+            _ => panic!("Expected Train command"),
+        }
+
+        // --no-augment overrides config to false
+        let cli_no_aug = Cli::try_parse_from([
+            "durian-sonic",
+            "train",
+            "--platform",
+            "android",
+            "--no-augment",
+        ])
+        .unwrap();
+        match cli_no_aug.command {
+            Some(Commands::Train {
+                no_augment,
+                augment,
+                ..
+            }) => {
+                assert!(no_augment);
+                assert!(!augment);
+            }
+            _ => panic!("Expected Train command"),
+        }
+
+        // --augment force-enables augmentation
+        let cli_aug =
+            Cli::try_parse_from(["durian-sonic", "train", "--platform", "iphone", "--augment"])
+                .unwrap();
+        match cli_aug.command {
+            Some(Commands::Train {
+                no_augment,
+                augment,
+                ..
+            }) => {
+                assert!(!no_augment);
+                assert!(augment);
+            }
+            _ => panic!("Expected Train command"),
+        }
+
+        // Passing both --augment and --no-augment must be rejected at CLI parse time
+        let cli_conflict = Cli::try_parse_from([
+            "durian-sonic",
+            "train",
+            "--platform",
+            "android",
+            "--augment",
+            "--no-augment",
+        ]);
+        assert!(
+            cli_conflict.is_err(),
+            "Passing both --augment and --no-augment must fail CLI parsing"
+        );
+    }
+
+    fn resolve_from_cli_args(args: &[&str], toml_value: bool) -> bool {
+        let cli = Cli::try_parse_from(args).expect("CLI args must parse");
+        match cli.command {
+            Some(Commands::Train {
+                augment,
+                no_augment,
+                ..
+            }) => resolve_enable_augmentation(
+                toml_value,
+                augment_override_from_flags(augment, no_augment),
+            ),
+            _ => panic!("Expected Train command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_train_augmentation_flag_resolution_and_banner() {
+        // Full CLI path: parsed (augment, no_augment) flags x TOML value -> resolved toggle
+        let base = ["durian-sonic", "train", "--platform", "android"];
+        let with_flag = |flag: &'static str| {
+            let mut v = base.to_vec();
+            v.push(flag);
+            v
+        };
+        for toml_value in [true, false] {
+            assert_eq!(resolve_from_cli_args(&base, toml_value), toml_value);
+            assert!(resolve_from_cli_args(&with_flag("--augment"), toml_value));
+            assert!(!resolve_from_cli_args(
+                &with_flag("--no-augment"),
+                toml_value
+            ));
+        }
+
+        // Verify canonical startup banner strings on TrainingConfig
+        let mut config = Config::default();
+        assert_eq!(
+            config.training.augmentation_status_banner(),
+            "On-the-Fly Augmentation: enabled (on-device)"
+        );
+        config.training.enable_augmentation = false;
+        assert_eq!(
+            config.training.augmentation_status_banner(),
+            "On-the-Fly Augmentation: disabled"
+        );
+    }
+
+    #[test]
+    fn test_select_compute_device_cpu_fallback_and_gpu_failfast() {
+        // --device cpu always selects Flex CPU without probing GPU
+        let (device_cpu, label_cpu, announcement_cpu) =
+            select_compute_device_with_probe("cpu", false, || {
+                panic!("--device cpu must not probe GPU")
+            })
+            .expect("--device cpu must always succeed");
+        assert_eq!(label_cpu, "cpu (forced)");
+        assert_eq!(announcement_cpu, "Device: CPU (forced)");
+        assert!(device_cpu.is_autodiff());
+        assert_eq!(device_cpu, burn::tensor::Device::flex().autodiff());
+
+        // --device auto in CI selects CPU without probing GPU
+        let (device_ci, label_ci, announcement_ci) =
+            select_compute_device_with_probe("auto", true, || {
+                panic!("--device auto in CI must skip GPU probe")
+            })
+            .expect("--device auto in CI must succeed");
+        assert_eq!(label_ci, "cpu (ci)");
+        assert!(announcement_ci.contains("CI environment detected"));
+        assert!(device_ci.is_autodiff());
+
+        // --device auto outside CI falls back to CPU when GPU probe fails
+        let (device_fb, label_fb, announcement_fb) =
+            select_compute_device_with_probe("auto", false, || {
+                Err("No suitable WGPU adapter".to_string())
+            })
+            .expect("--device auto must fall back to CPU when GPU is unavailable");
+        assert_eq!(label_fb, "cpu (auto-fallback)");
+        assert_eq!(
+            announcement_fb,
+            "Device: CPU (auto-fallback, no GPU available)"
+        );
+        assert!(device_fb.is_autodiff());
+        assert_eq!(device_fb, burn::tensor::Device::flex().autodiff());
+
+        // --device auto outside CI selects GPU when probe succeeds
+        let (device_gpu_auto, label_gpu_auto, announcement_gpu_auto) =
+            select_compute_device_with_probe("auto", false, || Ok(burn::tensor::Device::flex()))
+                .expect("--device auto must succeed when probe returns a device");
+        assert_eq!(label_gpu_auto, "gpu (auto)");
+        assert!(announcement_gpu_auto.contains("GPU (auto-detected"));
+        assert!(device_gpu_auto.is_autodiff());
+
+        // --device gpu succeeds when probe succeeds
+        let (device_gpu_forced, label_gpu_forced, announcement_gpu_forced) =
+            select_compute_device_with_probe("gpu", false, || Ok(burn::tensor::Device::flex()))
+                .expect("--device gpu must succeed when probe returns a device");
+        assert_eq!(label_gpu_forced, "gpu (forced)");
+        assert!(announcement_gpu_forced.contains("GPU (forced)"));
+        assert!(device_gpu_forced.is_autodiff());
+
+        // --device gpu fails fast with actionable message when probe fails
+        let err_gpu = select_compute_device_with_probe("gpu", false, || {
+            Err("No Vulkan/Metal adapter".to_string())
+        })
+        .expect_err("--device gpu must fail fast when GPU is unavailable");
+        let err_gpu_msg = format!("{}", err_gpu);
+        assert!(err_gpu_msg.contains("No Vulkan/Metal adapter"));
+        assert!(err_gpu_msg.contains("--device cpu"));
+        assert!(err_gpu_msg.contains("--device auto"));
+
+        // Invalid --device string fails fast
+        let err_invalid = select_compute_device_with_probe("tpu", false, || {
+            panic!("Invalid device must not probe GPU")
+        })
+        .expect_err("Invalid --device value must fail");
+        assert!(format!("{}", err_invalid).contains("Invalid --device 'tpu'"));
     }
 }

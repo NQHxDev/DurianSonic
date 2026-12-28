@@ -177,10 +177,10 @@ impl DurianAudioCnn {
         softmax(logits, 1)
     }
 
-    /// Saves model weights to .mpk file (MessagePack format) with full precision.
+    /// Saves model weights to a `.mpk` file (BurnpackStore binary format with `.mpk` suffix).
     ///
-    /// Creates parent directories if needed and normalizes .mpk suffix.
-    /// Uses Burn's BurnpackStore internally for FP32 serialization.
+    /// Creates parent directories if needed and normalizes `.mpk` suffix.
+    /// Uses Burn's `BurnpackStore` atomically for FP32 serialization.
     ///
     /// # Returns
     /// PathBuf to the saved .mpk file (should be < 2.0 MB)
@@ -188,7 +188,7 @@ impl DurianAudioCnn {
         save_module_mpk(self, output_path.as_ref())
     }
 
-    /// Loads model weights from .mpk file (MessagePack format).
+    /// Loads model weights from a `.mpk` file (BurnpackStore binary format with `.mpk` suffix).
     ///
     /// # Arguments
     /// - `input_path`: Path to .mpk file (with or without .mpk extension)

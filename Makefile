@@ -137,7 +137,7 @@ doc-check:
 
 .PHONY: ci
 ci: fmt-check clippy test doc-check arch-audit bench
-	@echo "✓ All CI checks passed"
+	@echo "PASS: All CI checks passed"
 
 .PHONY: doc
 doc:

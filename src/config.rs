@@ -39,10 +39,19 @@ use thiserror::Error;
 /// use durian_sonic::config::{Config, ConfigError};
 ///
 /// match Config::from_file("config.toml") {
-///     Ok(config) => { /* Use config */ },
-///     Err(ConfigError::IoError(_)) => { /* Handle file not found */ },
-///     Err(ConfigError::ParseError(_)) => { /* Handle invalid TOML */ },
-///     Err(ConfigError::ValidationError(_)) => { /* Handle invalid values */ },
+///     Ok(config) => {
+///         // Use config
+///         let _ = config;
+///     }
+///     Err(ConfigError::IoError(_)) => {
+///         // Handle file not found
+///     }
+///     Err(ConfigError::ParseError(_)) => {
+///         // Handle invalid TOML
+///     }
+///     Err(ConfigError::ValidationError(_)) => {
+///         // Handle invalid values
+///     }
 /// }
 /// ```
 #[derive(Debug, Error)]
@@ -76,7 +85,7 @@ pub enum ConfigError {
 /// config.training.epochs = 50;
 /// config.save_to_file("configs/custom.toml").unwrap();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub dsp: DspConfig,
@@ -236,6 +245,8 @@ fn default_label_smoothing() -> f32 {
     0.05
 }
 
+// Preserves 12 for legacy two-section TOMLs that omit early_stopping_patience;
+// TrainingConfig::default() and configs/default.toml use 15 for current MobileNetV4 runs.
 fn default_early_stopping_patience() -> usize {
     12
 }
@@ -258,6 +269,72 @@ fn default_stage2_min_epochs() -> usize {
 
 fn default_enable_augmentation() -> bool {
     true
+}
+
+impl Default for TrainingConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 80,
+            batch_size: 32,
+            learning_rate: 0.001,
+            weight_decay: 0.0001,
+            label_smoothing: 0.05,
+            early_stopping_patience: 15,
+            stage1_epochs: 5,
+            stage1_learning_rate: 0.001,
+            backbone_lr_multiplier: 0.1,
+            stage2_min_epochs: 5,
+            enable_augmentation: true,
+        }
+    }
+}
+
+impl TrainingConfig {
+    /// Human-readable status label for on-the-fly spectrogram augmentation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use durian_sonic::config::TrainingConfig;
+    ///
+    /// let mut cfg = TrainingConfig::default();
+    /// assert_eq!(cfg.augmentation_status_label(), "enabled (on-device)");
+    /// cfg.enable_augmentation = false;
+    /// assert_eq!(cfg.augmentation_status_label(), "disabled");
+    /// ```
+    pub fn augmentation_status_label(&self) -> &'static str {
+        if self.enable_augmentation {
+            "enabled (on-device)"
+        } else {
+            "disabled"
+        }
+    }
+
+    /// Pre-Epoch-1 banner line for on-the-fly spectrogram augmentation status.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use durian_sonic::config::TrainingConfig;
+    ///
+    /// let mut cfg = TrainingConfig::default();
+    /// assert_eq!(
+    ///     cfg.augmentation_status_banner(),
+    ///     "On-the-Fly Augmentation: enabled (on-device)"
+    /// );
+    /// cfg.enable_augmentation = false;
+    /// assert_eq!(
+    ///     cfg.augmentation_status_banner(),
+    ///     "On-the-Fly Augmentation: disabled"
+    /// );
+    /// ```
+    pub fn augmentation_status_banner(&self) -> &'static str {
+        if self.enable_augmentation {
+            "On-the-Fly Augmentation: enabled (on-device)"
+        } else {
+            "On-the-Fly Augmentation: disabled"
+        }
+    }
 }
 
 /// Model architecture configuration
@@ -394,45 +471,6 @@ impl Default for ModelConfig {
     }
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            dsp: DspConfig::default(),
-            dataset: DatasetConfig::default(),
-            training: TrainingConfig {
-                epochs: 80,
-                batch_size: 32,
-                learning_rate: 0.001,
-                weight_decay: 0.0001,
-                label_smoothing: 0.05,
-                early_stopping_patience: 15,
-                stage1_epochs: 5,
-                stage1_learning_rate: 0.001,
-                backbone_lr_multiplier: 0.1,
-                stage2_min_epochs: 5,
-                enable_augmentation: true,
-            },
-            model: ModelConfig {
-                hidden_layers: vec![],
-                activation: "relu".to_string(),
-                architecture: "mobilenetv4_conv_small".to_string(),
-                input_channels: 3,
-                input_height: 128,
-                input_width: 128,
-                pooling_mode: "freq_preserve".to_string(),
-                freq_bands: 4,
-                head_proj_dim: 128,
-                physics_features_dim: 4,
-                num_classes: 3,
-                dropout: 0.3,
-                use_pretrained: true,
-                pretrained_path: "pretrained/mobilenetv4_conv_small.burnpack".to_string(),
-                max_model_size_bytes: 20_000_000,
-            },
-        }
-    }
-}
-
 impl Config {
     /// Load configuration from a TOML file with automatic validation
     ///
@@ -484,6 +522,7 @@ impl Config {
     /// config.save_to_file("configs/custom.toml").unwrap();
     /// ```
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
+        self.validate()?;
         let content = toml::to_string_pretty(self)
             .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
         fs::write(path, content)?;
@@ -1465,7 +1504,15 @@ mod tests {
 
     #[test]
     fn test_training_config_enable_augmentation_from_default_toml() {
-        let config = Config::load_default().unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/default.toml");
+        let raw: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // Explicit key must exist; serde(default) would otherwise mask its removal
+        assert_eq!(
+            raw["training"]["enable_augmentation"].as_bool(),
+            Some(true),
+            "configs/default.toml must declare training.enable_augmentation = true explicitly"
+        );
+        let config = Config::from_file(&path).unwrap();
         assert!(config.training.enable_augmentation);
     }
 
@@ -1507,27 +1554,86 @@ mod tests {
 
     #[test]
     fn test_training_config_enable_augmentation_roundtrip_true() {
-        let mut config = Config::default();
-        config.training.enable_augmentation = true;
+        // Non-default `false` is the distinct failure mode vs test_save_and_load_roundtrip
+        for enabled in [true, false] {
+            let mut config = Config::default();
+            config.training.enable_augmentation = enabled;
 
-        let temp_file = NamedTempFile::new().unwrap();
-        config.save_to_file(temp_file.path()).unwrap();
+            let temp_file = NamedTempFile::new().unwrap();
+            config.save_to_file(temp_file.path()).unwrap();
+            let saved = std::fs::read_to_string(temp_file.path()).unwrap();
+            assert!(saved.contains(&format!("enable_augmentation = {}", enabled)));
 
-        let loaded_config = Config::from_file(temp_file.path()).unwrap();
-        assert!(loaded_config.training.enable_augmentation);
-        assert_eq!(loaded_config, config);
+            let loaded_config = Config::from_file(temp_file.path()).unwrap();
+            assert_eq!(loaded_config.training.enable_augmentation, enabled);
+            assert_eq!(loaded_config, config);
+        }
     }
 
     #[test]
-    fn test_training_config_enable_augmentation_roundtrip_false() {
+    fn test_save_to_file_rejects_invalid_config() {
         let mut config = Config::default();
-        config.training.enable_augmentation = false;
-
+        config.training.batch_size = 1;
         let temp_file = NamedTempFile::new().unwrap();
-        config.save_to_file(temp_file.path()).unwrap();
+        let err = config
+            .save_to_file(temp_file.path())
+            .expect_err("save_to_file must reject invalid config before writing");
+        assert!(matches!(err, ConfigError::ValidationError(_)));
+    }
 
-        let loaded_config = Config::from_file(temp_file.path()).unwrap();
-        assert!(!loaded_config.training.enable_augmentation);
-        assert_eq!(loaded_config, config);
+    #[test]
+    fn test_training_and_mobilenetv4_validation_boundaries() {
+        // batch_size = 1 violates BatchNorm minimum batch size of 2
+        let mut cfg = Config::default();
+        cfg.training.batch_size = 1;
+        assert!(cfg.validate().is_err());
+
+        // stage1_epochs > epochs
+        let mut cfg = Config::default();
+        cfg.training.epochs = 4;
+        cfg.training.stage1_epochs = 5;
+        assert!(cfg.validate().is_err());
+
+        // invalid stage1_learning_rate and backbone_lr_multiplier
+        let mut cfg = Config::default();
+        cfg.training.stage1_learning_rate = 0.0;
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.training.backbone_lr_multiplier = 1.5;
+        assert!(cfg.validate().is_err());
+
+        // mobilenetv4_conv_small constraints
+        let mut cfg = Config::default();
+        cfg.model.input_channels = 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.model.input_height = 100;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.model.pooling_mode = "invalid_pool".to_string();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.model.freq_bands = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.model.freq_bands = 5; // > 128 / 32 = 4
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.model.head_proj_dim = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.model.use_pretrained = true;
+        cfg.model.pretrained_path = "   ".to_string();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.model.max_model_size_bytes = 0;
+        assert!(cfg.validate().is_err());
     }
 }

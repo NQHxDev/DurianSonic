@@ -42,6 +42,18 @@ pub(super) fn atomic_temp_path(target: &Path, label: &str) -> PathBuf {
     }
 }
 
+fn cleanup_temp_file(path: &Path) {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                "Failed to remove temporary checkpoint file '{}': {}",
+                path.display(),
+                e
+            );
+        }
+    }
+}
+
 /// Save a Burn module atomically via a temporary sibling file and rename.
 pub(super) fn save_module_atomic_io<M: ModuleSnapshot>(
     module: &M,
@@ -56,48 +68,39 @@ pub(super) fn save_module_atomic_io<M: ModuleSnapshot>(
         .overwrite(true);
 
     if let Err(e) = module.save_into(&mut store) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(std::io::Error::other(format!("{:?}", e)));
+        cleanup_temp_file(&tmp_path);
+        return Err(std::io::Error::other(format!(
+            "Failed to serialize module to temporary file '{}' for '{}': {:?}",
+            tmp_path.display(),
+            path.display(),
+            e
+        )));
     }
 
     if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+        cleanup_temp_file(&tmp_path);
         return Err(e);
     }
 
     Ok(())
 }
 
-/// Save a Burn module to a normalized `.mpk` checkpoint file.
+/// Save a Burn module atomically to a normalized `.mpk` checkpoint file.
 pub(super) fn save_module_mpk<M: ModuleSnapshot>(
     module: &M,
     output_path: &Path,
 ) -> anyhow::Result<PathBuf> {
     let normalized_path = normalize_mpk_path(output_path);
-
-    if let Some(parent) = normalized_path.parent() {
-        ensure_parent_dir_io(&normalized_path)
-            .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-    }
-
-    if normalized_path.is_file() {
-        fs::remove_file(&normalized_path).with_context(|| {
-            format!(
-                "Failed to remove existing model file: {}",
-                normalized_path.display()
-            )
-        })?;
-    }
-
-    let mut store = BurnpackStore::from_file(&normalized_path);
-    module
-        .save_into(&mut store)
-        .map_err(|e| anyhow::anyhow!("Failed to save model: {:?}", e))?;
-
+    save_module_atomic_io(module, &normalized_path, "mpk").with_context(|| {
+        format!(
+            "Failed to atomically save model checkpoint to '{}'",
+            normalized_path.display()
+        )
+    })?;
     Ok(normalized_path)
 }
 
-/// Load a Burn module from a normalized `.mpk` checkpoint file.
+/// Load a Burn module from a normalized `.mpk` checkpoint file with strict validation.
 pub(super) fn load_module_mpk<M: ModuleSnapshot>(
     module: &mut M,
     input_path: &Path,
@@ -108,10 +111,101 @@ pub(super) fn load_module_mpk<M: ModuleSnapshot>(
         anyhow::bail!("Model file not found: {}", normalized_path.display());
     }
 
-    let mut store = BurnpackStore::from_file(&normalized_path);
-    module
+    let mut store = BurnpackStore::from_file(&normalized_path)
+        .auto_extension(false)
+        .validate(true)
+        .allow_partial(false);
+    let apply_result = module
         .load_from(&mut store)
         .with_context(|| format!("Failed to load model from {}", normalized_path.display()))?;
 
+    if !apply_result.errors.is_empty() {
+        anyhow::bail!(
+            "Checkpoint '{}' had {} tensor validation error(s): {:?}",
+            normalized_path.display(),
+            apply_result.errors.len(),
+            apply_result.errors
+        );
+    }
+
+    if !apply_result.missing.is_empty() {
+        anyhow::bail!(
+            "Checkpoint '{}' is incomplete ({} missing tensor(s)): {:?}",
+            normalized_path.display(),
+            apply_result.missing.len(),
+            apply_result.missing
+        );
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DurianMobileNetV4, PoolingMode};
+    use burn::tensor::{Device, Tensor};
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_save_and_load_module_mpk_atomic_roundtrip_and_overwrite() {
+        let device = Device::flex();
+        let dir = tempdir().unwrap();
+        let stem = dir.path().join("model_epoch_1");
+
+        let model_a = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 32, 3, 0.0, &device);
+        let saved_path = save_module_mpk(&model_a, &stem).expect("atomic save must succeed");
+        assert_eq!(saved_path, dir.path().join("model_epoch_1.mpk"));
+        assert!(saved_path.is_file());
+
+        // Overwrite atomically with a second model and verify no temp files remain.
+        let model_b = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 32, 3, 0.0, &device);
+        save_module_mpk(&model_b, &saved_path).expect("atomic overwrite must succeed");
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "No temp files should remain");
+
+        let mut loaded = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 32, 3, 0.0, &device);
+        load_module_mpk(&mut loaded, &stem).expect("strict load must succeed");
+
+        let mel = Tensor::<4>::ones([1, 3, 128, 128], &device);
+        let phys = Tensor::<2>::ones([1, 4], &device);
+        let expected: Vec<f32> = model_b
+            .forward(mel.clone(), phys.clone())
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let actual: Vec<f32> = loaded.forward(mel, phys).into_data().try_to_vec().unwrap();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn test_load_module_mpk_rejects_missing_corrupt_and_mismatched_architecture() {
+        let device = Device::flex();
+        let dir = tempdir().unwrap();
+
+        let mut target = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 32, 3, 0.0, &device);
+        let missing_err = load_module_mpk(&mut target, &dir.path().join("nope.mpk"))
+            .expect_err("Missing checkpoint must fail");
+        assert!(missing_err.to_string().contains("Model file not found"));
+
+        let corrupt_path = dir.path().join("corrupt.mpk");
+        fs::write(&corrupt_path, b"not a valid burnpack").unwrap();
+        assert!(load_module_mpk(&mut target, &corrupt_path).is_err());
+
+        // Save with head_proj_dim = 64, attempt strict load into head_proj_dim = 32.
+        let mismatched = DurianMobileNetV4::new(PoolingMode::GlobalAvg, 64, 3, 0.0, &device);
+        let mismatch_path = save_module_mpk(&mismatched, &dir.path().join("mismatch.mpk")).unwrap();
+        let err = load_module_mpk(&mut target, &mismatch_path)
+            .expect_err("Strict load must reject mismatched tensor shapes");
+        assert!(
+            err.to_string().contains("validation error")
+                || err.to_string().contains("Failed to load model"),
+            "Unexpected error message: {}",
+            err
+        );
+    }
 }

@@ -43,7 +43,8 @@ pub struct DataSplits<'a> {
 /// Collated mini-batch structure for training and evaluation.
 ///
 /// # Field Shapes
-/// - `mel_specs`: `[B, 3, 128, 128]` Z-score normalized [Log-Mel, Delta, Delta-Delta]
+/// - `mel_specs`: `[B, 3, 128, 128]` Z-score normalized `[Log-Mel, Delta, Delta-Delta]`
+///   (MobileNetV4 3-channel pipeline) or `[B, 1, 128, 128]` in `[0.0, 1.0]` (legacy 1-channel `collate_tap_batch`)
 /// - `phys_feats`: `[B, 4]` in `[0.0, 1.0]`
 /// - `targets`: `[B]` in `{0, 1, 2}`
 #[derive(Clone, Debug)]
@@ -186,7 +187,7 @@ pub struct RunInvocationContext {
 /// - Recording-level validation metrics: macro F1, balanced accuracy, overall accuracy
 /// - Recording-level test metrics: macro F1, balanced accuracy, overall accuracy, critical FP rate
 /// - Tap-level test metric: macro F1
-/// - Artifact size in bytes (checkpoint + metadata + reports)
+/// - Best checkpoint (`.mpk`) size in bytes
 ///
 /// # Examples
 ///
@@ -291,7 +292,7 @@ pub struct LatestRunReference {
     pub config_snapshot_rel_path: String,
     /// "run_id/run_context.json".
     pub run_context_rel_path: String,
-    /// Closed set of 9 validation/test summary metrics + artifact byte size.
+    /// Closed set of 8 validation/test summary metrics + best checkpoint byte size.
     pub metrics: LatestRunMetricsSummary,
 }
 

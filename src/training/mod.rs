@@ -31,7 +31,9 @@
 //!   atomic latest_run.json tracking, and 3-mode warm-start checkpoint resolution
 //! - **metrics**: Classification metrics and confusion matrix (`ConfusionMatrix3x3`)
 //! - **extraction**: Waveform DSP tap extraction and minority-class oversampling
-//! - **batch**: 1-channel and 3-channel batch collation with train-only Z-score normalization
+//! - **batch**: 1-channel and 3-channel batch collation, on-device temporal delta computation
+//!   (`compute_delta_on_device`), and unified single-transfer on-device batch preparation
+//!   (`OnDeviceBatchPreparer`) with train-only Z-score normalization
 //! - **visualization::svg**: Vector SVG confusion matrix dashboard renderer
 //! - **visualization::png**: Raster PNG heatmap renderer with pure-Rust encoding
 //!
@@ -65,10 +67,12 @@
 //!   and are never re-exported publicly:
 //!   - `optim::split_gradients_by_backbone`
 //!   - `optim::compute_stage_learning_rates`
+//!   - `batch::OnDeviceBatchPreparer::for_eval`
+//!   - `evaluation::evaluate_model_with_preparer`
 //!   - `evaluation::evaluate_model_with_details`
 //!   - `visualization::fonts::glyph_5x7`
 //!   - `visualization::svg::render_confusion_matrix_svg`
-//!   - `visualization::png::render_confusion_matrix_png`
+//!   - `visualization::render_confusion_matrix_png` (re-exported as `pub(super)` from `visualization::png`)
 //!   - `run_dir::platform_slug`
 //!   - `run_dir::format_run_timestamp`
 //!   - `run_dir::format_local_rfc3339`
@@ -77,6 +81,7 @@
 //!   - `run_dir::create_timestamped_run_dir_at`
 //!   - `run_dir::write_run_initialization_artifacts`
 //!   - `run_dir::write_latest_run_reference`
+//!   - `trainer::SplitTrainingParams`
 //!   - `trainer::train_model_on_splits_internal`
 //!
 //! External callers (including `src/main.rs`, `benches/`, and `tests/`) access training

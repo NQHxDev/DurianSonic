@@ -336,3 +336,114 @@ fn encode_rgb_png(path: &Path, width: u32, height: u32, pixels: &[[u8; 3]]) -> R
         .with_context(|| format!("Failed to write PNG to {}", path.display()))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::PlatformTarget;
+    use crate::training::types::{DualLevelEvaluation, EvaluationReport};
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    fn ieee_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn test_render_confusion_matrix_png_valid_chunks_and_zero_matrix() {
+        let dir = tempdir().unwrap();
+        let out_path = dir.path().join("cm.png");
+
+        let zero_report = EvaluationReport {
+            confusion: [[0; 3]; 3],
+            macro_f1: 0.0,
+            balanced_accuracy: 0.0,
+            overall_accuracy: 0.0,
+            per_class_precision: [0.0; 3],
+            per_class_recall: [0.0; 3],
+            per_class_f1: [0.0; 3],
+            critical_fp_ripe_rate: 0.0,
+        };
+        let zero_eval = DualLevelEvaluation {
+            tap_level: zero_report.clone(),
+            recording_level: zero_report,
+        };
+        let outcome = TrainingOutcome {
+            platform: PlatformTarget::Android,
+            class_weights: [1.0, 1.0, 1.0],
+            best_epoch: 1,
+            epochs_run: 1,
+            best_val_recording_macro_f1: 0.0,
+            artifact_path: PathBuf::from("model_epoch_1.mpk"),
+            artifact_size_bytes: 0,
+            val_evaluation: zero_eval.clone(),
+            test_evaluation: zero_eval,
+            epoch_history: vec![],
+            test_predictions: vec![],
+            report_files: vec![],
+            init_mode: "random_init".to_string(),
+            pretrained_source: None,
+            split_seed: 42,
+            train_fruit_ids: vec![],
+            val_fruit_ids: vec![],
+            test_fruit_ids: vec![],
+            excluded_fruit_ids: vec![],
+        };
+
+        render_confusion_matrix_png(&outcome, "Test Platform", &out_path)
+            .expect("Zero confusion matrix PNG render must succeed");
+
+        let bytes = std::fs::read(&out_path).unwrap();
+        assert!(bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+        // Walk every PNG chunk and verify CRC32 integrity + IHDR dimensions (1200x760).
+        let mut cursor = 8usize;
+        let mut saw_ihdr = false;
+        let mut saw_idat = false;
+        let mut saw_iend = false;
+
+        while cursor + 12 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let chunk_type = &bytes[cursor + 4..cursor + 8];
+            let data_start = cursor + 8;
+            let data_end = data_start + len;
+            let stored_crc = u32::from_be_bytes(bytes[data_end..data_end + 4].try_into().unwrap());
+            let computed_crc = ieee_crc32(&bytes[cursor + 4..data_end]);
+            assert_eq!(
+                stored_crc, computed_crc,
+                "Chunk {:?} CRC mismatch",
+                chunk_type
+            );
+
+            match chunk_type {
+                b"IHDR" => {
+                    saw_ihdr = true;
+                    let width =
+                        u32::from_be_bytes(bytes[data_start..data_start + 4].try_into().unwrap());
+                    let height = u32::from_be_bytes(
+                        bytes[data_start + 4..data_start + 8].try_into().unwrap(),
+                    );
+                    assert_eq!((width, height), (1200, 760));
+                }
+                b"IDAT" => saw_idat = true,
+                b"IEND" => saw_iend = true,
+                _ => {}
+            }
+            cursor = data_end + 4;
+        }
+
+        assert_eq!(cursor, bytes.len());
+        assert!(saw_ihdr && saw_idat && saw_iend);
+    }
+}
