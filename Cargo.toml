@@ -55,7 +55,7 @@ rand = "0.10.5"
 rand_chacha = "0.10.0"
 
 # Timestamping
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+jiff = "1.1.1"
 
 [dev-dependencies]
 criterion = "0.8.2"

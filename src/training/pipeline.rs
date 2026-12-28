@@ -14,7 +14,7 @@ use crate::dataset::{extract_physical_fruit_tag, PlatformTarget};
 use crate::model::DurianMobileNetV4;
 use anyhow::{Context, Result};
 use burn::tensor::Device;
-use chrono::Local;
+use jiff::ZonedDateTime;
 use std::path::{Path, PathBuf};
 
 /// Verify cross-platform transfer has zero data leakage.
@@ -210,7 +210,7 @@ pub fn run_platform_training(
         None => (
             None,
             RunOutputMode::CustomOutput,
-            format_local_rfc3339(&Local::now()),
+            format_local_rfc3339(&ZonedDateTime::now()),
         ),
     };
 
@@ -730,7 +730,7 @@ pub fn run_platform_training(
                     platform: platform_slug(platform).to_string(),
                     run_id: completed_run_id.clone(),
                     started_at: resolved.started_at.clone(),
-                    completed_at: format_local_rfc3339(&Local::now()),
+                    completed_at: format_local_rfc3339(&ZonedDateTime::now()),
                     best_epoch: outcome.best_epoch,
                     epochs_run: outcome.epochs_run,
                     checkpoint_rel_path: format!("{}/{}", completed_run_id, checkpoint_name),

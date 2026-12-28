@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 
 use super::types::{
     LatestRunReference, ResolvedRunDir, ResolvedWarmStart, RunInvocationContext, RunOutputMode,
@@ -45,12 +45,12 @@ pub(super) fn platform_slug(platform: PlatformTarget) -> &'static str {
     }
 }
 
-pub(super) fn format_run_timestamp(dt: &DateTime<Local>) -> String {
-    dt.format("%Y-%m-%d_%H-%M-%S").to_string()
+pub(super) fn format_run_timestamp(dt: &ZonedDateTime) -> String {
+    dt.strftime("%Y-%m-%d_%H-%M-%S").to_string()
 }
 
-pub(super) fn format_local_rfc3339(dt: &DateTime<Local>) -> String {
-    dt.to_rfc3339()
+pub(super) fn format_local_rfc3339(dt: &ZonedDateTime) -> String {
+    dt.timestamp().display_with_offset(dt.offset()).to_string()
 }
 
 pub(super) fn normalize_path_slashes(path: &Path) -> String {
@@ -168,7 +168,7 @@ pub(super) fn write_file_atomic(target: &Path, content: &[u8]) -> Result<()> {
 
 pub(super) fn create_timestamped_run_dir_at(
     artifact_root: &Path,
-    base_timestamp: &DateTime<Local>,
+    base_timestamp: &ZonedDateTime,
 ) -> Result<(PathBuf, String)> {
     fs::create_dir_all(artifact_root).with_context(|| {
         format!(
@@ -275,7 +275,7 @@ pub fn prepare_training_run_dir_under(
     artifact_root: &Path,
     custom_output: Option<&Path>,
 ) -> Result<ResolvedRunDir> {
-    let started_at_dt = Local::now();
+    let started_at_dt = ZonedDateTime::now();
     let started_at = format_local_rfc3339(&started_at_dt);
 
     if let Some(custom_path) = custom_output {
@@ -833,11 +833,9 @@ mod tests {
 
     #[test]
     fn test_format_run_timestamp_strict_ascii_format() {
-        use chrono::TimeZone;
-
-        let dt = Local
-            .with_ymd_and_hms(2026, 12, 26, 17, 13, 42)
-            .single()
+        let dt = jiff::civil::date(2026, 12, 26)
+            .at(17, 13, 42, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .unwrap();
         let formatted = format_run_timestamp(&dt);
 
@@ -849,11 +847,12 @@ mod tests {
 
     #[test]
     fn test_format_local_rfc3339_includes_offset() {
-        let now = Local::now();
+        let now = ZonedDateTime::now();
         let formatted = format_local_rfc3339(&now);
 
         assert!(formatted.contains('T'));
         assert!(formatted.contains('+') || formatted.contains('-'));
+        assert!(!formatted.contains('['));
     }
 
     #[test]
@@ -912,14 +911,12 @@ mod tests {
 
     #[test]
     fn test_create_timestamped_run_dir_at_base_name() {
-        use chrono::TimeZone;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
-        let dt = Local
-            .with_ymd_and_hms(2026, 12, 26, 17, 13, 42)
-            .single()
+        let dt = jiff::civil::date(2026, 12, 26)
+            .at(17, 13, 42, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .unwrap();
 
         let (run_dir, run_id) = create_timestamped_run_dir_at(artifact_root, &dt).unwrap();
@@ -931,14 +928,12 @@ mod tests {
 
     #[test]
     fn test_create_timestamped_run_dir_at_collision_suffix() {
-        use chrono::TimeZone;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
 
-        let dt = Local
-            .with_ymd_and_hms(2026, 12, 26, 17, 13, 42)
-            .single()
+        let dt = jiff::civil::date(2026, 12, 26)
+            .at(17, 13, 42, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .unwrap();
 
         let (run_dir1, run_id1) = create_timestamped_run_dir_at(artifact_root, &dt).unwrap();
@@ -1825,13 +1820,11 @@ mod tests {
 
     #[test]
     fn test_create_timestamped_run_dir_at_exhausts_100_slots_actionable_error() {
-        use chrono::TimeZone;
-
         let dir = tempdir().unwrap();
         let artifact_root = dir.path();
-        let dt = Local
-            .with_ymd_and_hms(2026, 12, 26, 17, 13, 42)
-            .single()
+        let dt = jiff::civil::date(2026, 12, 26)
+            .at(17, 13, 42, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .unwrap();
         let base = format_run_timestamp(&dt);
 
