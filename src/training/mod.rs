@@ -2,9 +2,9 @@
 //!
 //! This module provides end-to-end training capabilities for the DurianSonic acoustic
 //! ripeness classifier, from DSP tap extraction through model training to report generation.
-//! It is decomposed into 15 focused, single-responsibility submodules organized in a strict
-//! 7-layer acyclic dependency graph to enable safe modification, rapid navigation, and
-//! isolated unit testing.
+//! It is decomposed into 16 focused, single-responsibility submodules (across 17 files
+//! including `mod.rs`) organized in a strict 7-layer acyclic dependency graph to enable safe
+//! modification, rapid navigation, and isolated unit testing.
 //!
 //! # Submodule Responsibility Catalog
 //!
@@ -15,7 +15,8 @@
 //!
 //! - **types**: Core domain data structures (`TapSample`, `DataSplits`, `DurianBatch`,
 //!   `TrainingOptions`, `EvaluationReport`, `DualLevelEvaluation`, `EpochHistoryEntry`,
-//!   `RecordingPredictionDetail`, `TrainingOutcome`)
+//!   `RecordingPredictionDetail`, `TrainingOutcome`, `RunOutputMode`, `ResolvedRunDir`,
+//!   `RunInvocationContext`, `LatestRunMetricsSummary`, `LatestRunReference`, `ResolvedWarmStart`)
 //! - **optim**: Gradient descent optimizers, learning rate schedules, early stopping,
 //!   and Stage 2 differential-LR helpers (`GradientDescent`, `LearningRateSchedule`,
 //!   `EarlyStoppingAction`, `EarlyStopping`, plus internal `split_gradients_by_backbone`
@@ -26,9 +27,13 @@
 //!
 //! ## Layer 1: Primitive Operations (Depend Only on Layer 0)
 //!
+//! - **run_dir**: Timestamped run directory lifecycle, config/context snapshot persistence,
+//!   atomic latest_run.json tracking, and 3-mode warm-start checkpoint resolution
 //! - **metrics**: Classification metrics and confusion matrix (`ConfusionMatrix3x3`)
 //! - **extraction**: Waveform DSP tap extraction and minority-class oversampling
-//! - **batch**: 1-channel and 3-channel batch collation with train-only Z-score normalization
+//! - **batch**: 1-channel and 3-channel batch collation, on-device temporal delta computation
+//!   (`compute_delta_on_device`), and unified single-transfer on-device batch preparation
+//!   (`OnDeviceBatchPreparer`) with train-only Z-score normalization
 //! - **visualization::svg**: Vector SVG confusion matrix dashboard renderer
 //! - **visualization::png**: Raster PNG heatmap renderer with pure-Rust encoding
 //!
@@ -56,16 +61,28 @@
 //! from coupling to implementation details:
 //!
 //! - **All submodules are declared private** (`mod <name>;`, never `pub mod`)
-//! - **27 public symbols are re-exported explicitly** via individual `pub use` statements
+//! - **40 public symbols are re-exported explicitly** via individual `pub use` statements
 //!   (zero glob re-exports like `pub use submodule::*;`)
 //! - **Internal cross-submodule helpers use `pub(super)` visibility** (never `pub(crate)`)
 //!   and are never re-exported publicly:
 //!   - `optim::split_gradients_by_backbone`
 //!   - `optim::compute_stage_learning_rates`
+//!   - `batch::OnDeviceBatchPreparer::for_eval`
+//!   - `evaluation::evaluate_model_with_preparer`
 //!   - `evaluation::evaluate_model_with_details`
 //!   - `visualization::fonts::glyph_5x7`
 //!   - `visualization::svg::render_confusion_matrix_svg`
-//!   - `visualization::png::render_confusion_matrix_png`
+//!   - `visualization::render_confusion_matrix_png` (re-exported as `pub(super)` from `visualization::png`)
+//!   - `run_dir::platform_slug`
+//!   - `run_dir::format_run_timestamp`
+//!   - `run_dir::format_local_rfc3339`
+//!   - `run_dir::normalize_path_slashes`
+//!   - `run_dir::write_file_atomic`
+//!   - `run_dir::create_timestamped_run_dir_at`
+//!   - `run_dir::write_run_initialization_artifacts`
+//!   - `run_dir::write_latest_run_reference`
+//!   - `trainer::SplitTrainingParams`
+//!   - `trainer::train_model_on_splits_internal`
 //!
 //! External callers (including `src/main.rs`, `benches/`, and `tests/`) access training
 //! functionality exclusively through the public facade `durian_sonic::training::*`. Attempting
@@ -88,7 +105,7 @@
 //!   ↓
 //! Layer 2: evaluation, visualization (facade)
 //!   ↓
-//! Layer 1: metrics, extraction, batch, visualization::{svg, png}
+//! Layer 1: run_dir, metrics, extraction, batch, visualization::{svg, png}
 //!   ↓
 //! Layer 0: types, optim, loss, aggregation, visualization::fonts
 //! ```
@@ -166,6 +183,7 @@ mod extraction;
 mod loss;
 mod metrics;
 mod optim;
+mod run_dir;
 mod types;
 
 // Layer 2-5 service and orchestration submodules
@@ -177,10 +195,12 @@ mod trainer;
 // Nested visualization sub-area (Layers 0-2)
 mod visualization;
 
-// Public API: Domain Types (9 items)
+// Public API: Domain Types (15 items)
 pub use types::{
     DataSplits, DualLevelEvaluation, DurianBatch, EpochHistoryEntry, EvaluationReport,
-    RecordingPredictionDetail, TapSample, TrainingOptions, TrainingOutcome,
+    LatestRunMetricsSummary, LatestRunReference, RecordingPredictionDetail, ResolvedRunDir,
+    ResolvedWarmStart, RunInvocationContext, RunOutputMode, TapSample, TrainingOptions,
+    TrainingOutcome,
 };
 
 // Public API: Optimizers & Control (4 items)
@@ -192,8 +212,11 @@ pub use metrics::ConfusionMatrix3x3;
 // Public API: DSP Extraction (2 items)
 pub use extraction::{extract_dataset_tap_samples, extract_tap_samples_from_waveform};
 
-// Public API: Batch & Normalization (3 items)
-pub use batch::{collate_tap_batch, collate_tap_batch_3ch, compute_channel_norm_stats};
+// Public API: Batch & Normalization (5 items)
+pub use batch::{
+    collate_tap_batch, collate_tap_batch_3ch, compute_channel_norm_stats, compute_delta_on_device,
+    OnDeviceBatchPreparer,
+};
 
 // Public API: Loss (1 item)
 pub use loss::weighted_cross_entropy_loss;
@@ -209,6 +232,12 @@ pub use reports::export_training_reports;
 
 // Public API: Training Loop (1 item)
 pub use trainer::train_model_on_splits;
+
+// Public API: Run Directory Lifecycle (5 items)
+pub use run_dir::{
+    default_platform_artifact_root, prepare_training_run_dir, prepare_training_run_dir_under,
+    read_latest_run_reference, resolve_warm_start_checkpoint,
+};
 
 // Public API: Pipeline & Anti-Leakage (2 items)
 pub use pipeline::{run_platform_training, verify_cross_platform_anti_leakage};

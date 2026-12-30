@@ -5,7 +5,7 @@ Architectural Audit CLI for Training Module Refactoring (FR-005, SC-007)
 Enforces 5 fail-closed gates against src/training/ modular structure:
 - GATE-LAYOUT: Modular directory exists, monolith removed
 - GATE-SIZE: All files <= max production lines (default 800)
-- GATE-FACADE: 0 pub mod, 0 pub(crate) widening, exact 27-symbol set equality, 4 mandatory doc sections
+- GATE-FACADE: 0 pub mod, 0 pub(crate) widening, exact 40-symbol set equality, 4 mandatory doc sections
 - GATE-ACYCLIC: 0 cycles, 0 upward layer violations, FR-009 visualization boundary
 - GATE-HYGIENE: 0 wildcard sibling imports, 0 decorative separators, 0 emojis
 
@@ -32,6 +32,7 @@ LAYER_MAP = {
     "loss.rs": 0,
     "aggregation.rs": 0,
     "visualization/fonts.rs": 0,
+    "run_dir.rs": 1,
     "metrics.rs": 1,
     "extraction.rs": 1,
     "batch.rs": 1,
@@ -45,9 +46,9 @@ LAYER_MAP = {
     "mod.rs": 6,
 }
 
-# Exact 27 public symbols per contracts/training-public-api.md Section 1.2
+# Exact 40 public symbols: 38 from training-run-artifacts.md + 2 from gpu-augmentation-pipeline.md
 REQUIRED_PUBLIC_SYMBOLS = {
-    # Types (9)
+    # Types (15 = 9 existing + 6 new)
     "DataSplits",
     "DualLevelEvaluation",
     "DurianBatch",
@@ -57,6 +58,12 @@ REQUIRED_PUBLIC_SYMBOLS = {
     "TapSample",
     "TrainingOptions",
     "TrainingOutcome",
+    "RunOutputMode",
+    "ResolvedRunDir",
+    "RunInvocationContext",
+    "LatestRunMetricsSummary",
+    "LatestRunReference",
+    "ResolvedWarmStart",
     # Optimizers & Control (4)
     "EarlyStopping",
     "EarlyStoppingAction",
@@ -72,10 +79,12 @@ REQUIRED_PUBLIC_SYMBOLS = {
     # Extraction (2)
     "extract_dataset_tap_samples",
     "extract_tap_samples_from_waveform",
-    # Batch & Normalization (3)
+    # Batch & Normalization (5 = 3 existing + 2 new GPU-accelerated on-device batch prep)
     "collate_tap_batch",
     "collate_tap_batch_3ch",
     "compute_channel_norm_stats",
+    "compute_delta_on_device",
+    "OnDeviceBatchPreparer",
     # Evaluation (1)
     "evaluate_model",
     # Reports (1)
@@ -85,6 +94,12 @@ REQUIRED_PUBLIC_SYMBOLS = {
     # Pipeline & Anti-Leakage (2)
     "run_platform_training",
     "verify_cross_platform_anti_leakage",
+    # Run Directory Lifecycle (5 new)
+    "default_platform_artifact_root",
+    "prepare_training_run_dir",
+    "prepare_training_run_dir_under",
+    "resolve_warm_start_checkpoint",
+    "read_latest_run_reference",
 }
 
 # 4 mandatory documentation section markers in mod.rs (FR-010)
@@ -613,11 +628,13 @@ def check_layer_violations(graph: Dict[str, Set[str]]) -> List[str]:
     for source, deps in sorted(graph.items()):
         source_layer = LAYER_MAP.get(source)
         if source_layer is None:
+            violations.append(f"{source}: Unregistered module missing from LAYER_MAP")
             continue
 
         for dep in sorted(deps):
             dep_layer = LAYER_MAP.get(dep)
             if dep_layer is None:
+                violations.append(f"{source} -> {dep}: Dependency target missing from LAYER_MAP")
                 continue
 
             # Strict rule: layer(source) > layer(target)

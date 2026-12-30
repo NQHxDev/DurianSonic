@@ -471,6 +471,11 @@ pub fn export_training_reports(
         )?;
         writeln!(
             f,
+            "| **Training** | On-the-Fly Spectrogram Augmentation | `{}` |",
+            config.training.augmentation_status_label()
+        )?;
+        writeln!(
+            f,
             "| **Class Weights** | Raw Platform Inverse Frequency `[Unripe, Ripe, Overripe]` | `[{:.3}, {:.3}, {:.3}]` |",
             outcome.class_weights[0], outcome.class_weights[1], outcome.class_weights[2]
         )?;
@@ -510,15 +515,23 @@ pub fn export_training_reports(
 
     // 6. Export confusion_matrix.svg (High-resolution vector Confusion Matrix image)
     let svg_path = report_dir.join("confusion_matrix.svg");
-    if render_confusion_matrix_svg(outcome, platform_name, &svg_path).is_ok() {
-        generated_files.push(svg_path);
-    }
+    render_confusion_matrix_svg(outcome, platform_name, &svg_path).with_context(|| {
+        format!(
+            "Failed to render confusion matrix SVG: {}. Check permissions and disk space.",
+            svg_path.display()
+        )
+    })?;
+    generated_files.push(svg_path);
 
     // 7. Export confusion_matrix.png (High-resolution raster PNG heatmap image)
     let png_path = report_dir.join("confusion_matrix.png");
-    if render_confusion_matrix_png(outcome, platform_name, &png_path).is_ok() {
-        generated_files.push(png_path);
-    }
+    render_confusion_matrix_png(outcome, platform_name, &png_path).with_context(|| {
+        format!(
+            "Failed to render confusion matrix PNG: {}. Check permissions and disk space.",
+            png_path.display()
+        )
+    })?;
+    generated_files.push(png_path);
 
     Ok(generated_files)
 }
@@ -652,5 +665,143 @@ mod tests {
         // Verify evaluation_report.md formats best_epoch/epochs_run accurately
         let md = fs::read_to_string(report_dir.join("evaluation_report.md")).unwrap();
         assert!(md.contains("(Epoch `2/4`)"));
+    }
+
+    fn make_sample_training_outcome(
+        platform: PlatformTarget,
+        artifact_path: std::path::PathBuf,
+    ) -> TrainingOutcome {
+        let sample_eval = EvaluationReport {
+            confusion: [[8, 1, 0], [1, 7, 1], [0, 1, 6]],
+            per_class_precision: [0.8889, 0.7778, 0.8571],
+            per_class_recall: [0.8889, 0.7778, 0.8571],
+            per_class_f1: [0.8889, 0.7778, 0.8571],
+            macro_f1: 0.8413,
+            balanced_accuracy: 0.8413,
+            overall_accuracy: 0.84,
+            critical_fp_ripe_rate: 0.1111,
+        };
+        let dual_eval = DualLevelEvaluation {
+            tap_level: sample_eval.clone(),
+            recording_level: sample_eval,
+        };
+
+        TrainingOutcome {
+            platform,
+            class_weights: [0.548, 1.419, 2.129],
+            best_epoch: 2,
+            epochs_run: 4,
+            best_val_recording_macro_f1: 0.8413,
+            artifact_path,
+            artifact_size_bytes: 11_000_000,
+            val_evaluation: dual_eval.clone(),
+            test_evaluation: dual_eval,
+            epoch_history: vec![],
+            test_predictions: vec![],
+            report_files: vec![],
+            init_mode: "kaiming".to_string(),
+            pretrained_source: None,
+            split_seed: 42,
+            train_fruit_ids: vec![1, 2, 3],
+            val_fruit_ids: vec![4, 5],
+            test_fruit_ids: vec![6, 7],
+            excluded_fruit_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn test_export_training_reports_propagates_svg_error_strictly() {
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let report_dir = temp_dir.path().join("reports");
+        fs::create_dir(&report_dir).unwrap();
+
+        // Create a directory with the SVG filename to block writing
+        let svg_blocker = report_dir.join("confusion_matrix.svg");
+        fs::create_dir(&svg_blocker).unwrap();
+
+        let outcome = make_sample_training_outcome(
+            PlatformTarget::Android,
+            report_dir.join("model_epoch_2.mpk"),
+        );
+
+        let config = Config::default();
+        let result = export_training_reports(&outcome, &config, (120, 30, 25), &report_dir);
+
+        assert!(result.is_err(), "Should propagate SVG write error");
+    }
+
+    #[test]
+    fn test_export_training_reports_accurate_platform_identity_custom_path() {
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let report_dir = temp_dir.path().join("custom_experiment_output");
+
+        let outcome = make_sample_training_outcome(
+            PlatformTarget::Android,
+            report_dir.join("model_epoch_2.mpk"),
+        );
+
+        let config = Config::default();
+        export_training_reports(&outcome, &config, (120, 30, 25), &report_dir).unwrap();
+
+        // Verify platform identity in confusion_matrix.csv
+        let csv = fs::read_to_string(report_dir.join("confusion_matrix.csv")).unwrap();
+        assert!(csv.contains("Android (WAV PCM)"));
+
+        // Verify platform identity in metrics.json
+        let metrics_raw = fs::read_to_string(report_dir.join("metrics.json")).unwrap();
+        let metrics: serde_json::Value = serde_json::from_str(&metrics_raw).unwrap();
+        assert_eq!(metrics["platform"], "Android (WAV PCM)");
+
+        // Verify platform identity in evaluation_report.md
+        let md = fs::read_to_string(report_dir.join("evaluation_report.md")).unwrap();
+        assert!(md.contains("Android (WAV PCM)"));
+
+        // Verify platform identity in SVG
+        let svg = fs::read_to_string(report_dir.join("confusion_matrix.svg")).unwrap();
+        assert!(svg.contains("Android (WAV PCM)"));
+    }
+
+    #[test]
+    fn test_export_training_reports_persists_enable_augmentation_in_metrics_and_markdown() {
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let outcome = make_sample_training_outcome(
+            PlatformTarget::Iphone,
+            temp_dir.path().join("model_epoch_2.mpk"),
+        );
+
+        for (case_name, enabled, expected_status_token) in [
+            ("reports_enabled", true, "`enabled (on-device)`"),
+            ("reports_disabled", false, "`disabled`"),
+        ] {
+            let report_dir = temp_dir.path().join(case_name);
+            let mut config = Config::default();
+            config.training.enable_augmentation = enabled;
+
+            export_training_reports(&outcome, &config, (120, 30, 25), &report_dir)
+                .expect("export_training_reports should succeed");
+
+            let metrics_raw = fs::read_to_string(report_dir.join("metrics.json")).unwrap();
+            let metrics: serde_json::Value = serde_json::from_str(&metrics_raw).unwrap();
+            assert_eq!(
+                metrics["hyperparameters"]["training"]["enable_augmentation"], enabled,
+                "metrics.json should persist enable_augmentation={}",
+                enabled
+            );
+
+            let md = fs::read_to_string(report_dir.join("evaluation_report.md")).unwrap();
+            let (_, section_4) = md
+                .split_once("## 4.")
+                .expect("evaluation_report.md should include Section 4 hyperparameters");
+            let aug_line = section_4
+                .lines()
+                .find(|line| line.contains("On-the-Fly Spectrogram Augmentation"))
+                .expect("Section 4 should contain an On-the-Fly Spectrogram Augmentation row");
+            assert!(
+                aug_line.contains(expected_status_token),
+                "Section 4 augmentation row '{}' should contain {}",
+                aug_line,
+                expected_status_token
+            );
+        }
     }
 }
